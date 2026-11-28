@@ -140,6 +140,57 @@ export async function setDeepBacktestRange({ from, to, _deps } = {}) {
   if (from > to) throw new Error('from must be on or before to.');
   const { evaluate, getClient } = _resolve(_deps);
 
+  // ── Step 0 — same-range short-circuit ────────────────────────────────
+  // Asking for the range that is already displayed is NOT an error: the
+  // dates are valid and inside the available range, nothing would change.
+  // Walking the calendar anyway takes 13 month-steps, then fails at the
+  // still-disabled Select button (Day cells never enable because the panel
+  // already holds that range), and the calendar path reports the failure as
+  // "the requested dates are outside the available chart range" — a FALSE
+  // claim about valid dates. Detect the already-set range from the panel
+  // header (readDeepStats, i.e. the DISPLAYED range — never the request
+  // values alone) and short-circuit with success:true, noop:true.
+  //
+  // A no-op is only claimed when the range could actually be read. If the
+  // panel is closed or a read fails, we do NOT know what is displayed, so
+  // the calendar walk proceeds and its real error is reported instead — a
+  // claimed no-op that was never verified is the false-success class this
+  // tool is removing.
+  const wantFrom = new Date(from + 'T00:00:00Z')
+    .toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+  const wantTo = new Date(to + 'T00:00:00Z')
+    .toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
+
+  const matchRange = (text) => {
+    if (!text) return false;
+    // Normalise the panel's own separators (em/en dash, NBSP) and whitespace.
+    const t = String(text).replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
+    // "Jan 1, 2015 — Jun 30, 2016": both endpoints must appear. TradingView
+    // renders a custom range with the same "Mon D, YYYY" shape, so a plain
+    // substring test is enough; ranges shorter than a month are excluded by
+    // requiring BOTH endpoints to match.
+    return t.includes(wantFrom) && t.includes(wantTo);
+  };
+
+  const currentRange = await readDeepStats({ wait: false, _deps });
+  if (currentRange.success && matchRange(currentRange.range)) {
+    return {
+      success: true,
+      noop: true,
+      stats_moved: false,
+      requested: { from, to },
+      display_range: currentRange.range,
+      mode: currentRange.mode,
+      evidence: {
+        before: { range: currentRange.range, trade_count: currentRange.trade_count ?? null },
+        after: { range: currentRange.range, trade_count: currentRange.trade_count ?? null },
+        stats_moved: false,
+        note: 'No calendar interaction was performed: the requested range already matches the range displayed in the Strategy Tester header, so there was nothing to change.',
+      },
+      note: `No-op: the panel already displays ${wantFrom} — ${wantTo}; the requested range is inside the available chart range and is already active, so no change was made.`,
+    };
+  }
+
   // ── Verified calendar-walk algorithm (live-verified against TV 3.5.1) ──
   // The shipped 2026 implementation was a no-op against TV 3.5.1 for three
   // confirmed reasons:
@@ -487,10 +538,6 @@ export async function setDeepBacktestRange({ from, to, _deps } = {}) {
   // updates the header label first and re-renders the stat cards a moment
   // later, so a range-only match returns stale values.
   const deadline = Date.now() + 90000;
-  const wantFrom = new Date(from + 'T00:00:00Z')
-    .toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
-  const wantTo = new Date(to + 'T00:00:00Z')
-    .toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
   const fromDay = wantFrom.slice(0, wantFrom.lastIndexOf(', ')); // "Mar 1"
   let afterEvidence = null;
   let settledReads = 0;
@@ -842,19 +889,35 @@ export async function getEquitySummary({ _deps } = {}) {
 /**
  * Read the per-trade table on the Strategy Tester's "List of trades" tab.
  *
- * The table is VIRTUALISED: only ~12 of N rows are in the DOM at a time, so
- * a single scrape misses the rest. This tool:
+ * The table is VIRTUALISED: only ~12 of N rows are in the DOM at a time, and
+ * the rendered window FOLLOWS the container's scroll offset, so a single
+ * scrape (or a walk that starts wherever the panel happens to be parked)
+ * silently misses the trades outside that window. This tool:
  *   1. clicks the trade-list header tab (real CDP mouse, not .click());
  *   2. reads the visible rows;
- *   3. scrolls the table's container down, re-reads, and de-dupes by
- *      trade number until scrolling stops producing new rows;
- *   4. returns the collected rows in the panel's own (newest-first) order.
+ *   3. REWINDS the container to the top, so the walk below starts at the
+ *      first trade instead of the window the panel happened to be parked
+ *      on (a parked-bottom panel otherwise yields only the last ~10 rows);
+ *   4. scrolls the container down, re-reads, and de-dupes by trade number
+ *      until the panel's own trade count is reached or no new rows arrive;
+ *   5. restores the scroll position the panel was left at;
+ *   6. returns the collected rows in the panel's own (newest-first) order.
  *
- * The `max_trades` cap limits how many rows are returned. When the panel
- * shows the STANDARD backtest the trade count is small and the loop
- * terminates after one or two scrolls — the same scrape works in both modes.
+ * COMPLETENESS CONTRACT (the point of this tool): the panel's trade count is
+ * read from its trade-count card via readDeepStats (the trade list's own
+ * DOM carries no total — its heading is followed by the column headers, and
+ * a number found there is a TRADE number). Every result states `complete`,
+ * `expected_trades`, `missing_trades` and, when the harvest fell short,
+ * `incomplete_reason` + an INCOMPLETE note. A short harvest is therefore
+ * loud, never silently success:true. `complete: null` means no total was
+ * available, so completeness is UNVERIFIED — not complete.
+ *
+ * The `max_trades` cap limits how many rows are returned. Reaching the cap
+ * is reported as an incomplete harvest (`incomplete_reason:
+ * "max_trades cap reached"`), because a capped read is not a complete one.
  * The empty-table case (a range with zero trades) returns trade_count: 0
- * with an explanatory note rather than an error.
+ * with an explanatory note rather than an error, and only claims
+ * completeness when the panel confirms a zero-trade range.
  */
 export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
   const { evaluate } = _resolve(_deps);
@@ -950,11 +1013,15 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
           if (cells.length) rows.push(cells);
         });
 
-        // Report the trade-count footer when present (the "List of trades"
-        // header states the total), plus the scroll position for the caller.
-        var total = null;
-        var m = text.match(/List of trades\\s*([0-9][0-9,]*)/i);
-        if (m) total = m[1];
+        // The "List of trades" heading is followed IMMEDIATELY by the table's
+        // own column headers ("Trade number Type Date and time ..."), so any
+        // number after it is a TRADE NUMBER, not a total. Matching one there
+        // (the old regex read "10Long" off the first visible row) reported
+        // trade_count:10 on a 149-trade run — and the collector then stopped
+        // "complete" after 10 rows. There is no trade-count text in this
+        // tab's DOM at all, so no total is claimed here; the caller reads the
+        // panel's authoritative count from its trade-count card via
+        // readDeepStats and reports completeness against THAT.
 
         return {
           ok: true,
@@ -962,7 +1029,6 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
           mode: deep ? 'deep' : 'standard',
           headers: headerCells,
           rows: rows,
-          total: total,
           scroll: scroller ? { top: scroller.scrollTop, height: scroller.clientHeight, scrollHeight: scroller.scrollHeight } : null,
           source: 'dom',
         };
@@ -983,16 +1049,40 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
     };
   }
   if (first.empty) {
+    // Zero rows is a valid answer, but only claim completeness when the
+    // panel agrees the current range really has no trades — an empty table
+    // while a deep run is recomputing is a mid-refresh artifact, not a
+    // zero-trade range.
+    let emptyTotal = null;
+    try {
+      const st = await readDeepStats({ wait: false, _deps });
+      if (st.success && st.trade_count) {
+        const n = Number(String(st.trade_count).replace(/[^\d]/g, ''));
+        if (Number.isFinite(n)) emptyTotal = n;
+      }
+    } catch { /* the completeness fields below degrade to unverified */ }
+    const emptyComplete = emptyTotal === null ? null : emptyTotal === 0;
     return {
       success: true,
       mode: first.mode,
       deep: first.deep,
-      trade_count: 0,
+      trade_count: emptyTotal ?? 0,
       collected: 0,
+      unique_collected: 0,
+      complete: emptyComplete,
+      complete_source: emptyTotal === null ? 'unverified' : 'panel_trade_count',
+      expected_trades: emptyTotal,
+      missing_trades: emptyComplete === true ? 0 : emptyTotal,
+      incomplete_reason: emptyComplete === true
+        ? null
+        : 'the panel did not confirm a zero-trade range, so an empty table cannot be proven complete',
+      max_trades_cap: cap,
       headers: first.headers || [],
       trades: [],
       empty: true,
-      note: 'The per-trade table has no rows for the current range (zero closed trades).',
+      note: emptyComplete === true
+        ? 'The per-trade table has no rows for the current range (zero closed trades).'
+        : 'The per-trade table rendered no rows, but the panel did not confirm a zero-trade range — a deep run mid-recompute shows an empty table. Retry to confirm.',
       source: 'dom',
     };
   }
@@ -1011,17 +1101,76 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
   };
   ingest(first.rows);
 
-  // Total trade count from the footer if available — lets us stop early
-  // without scrolling the whole virtualised list when it is tiny.
-  let knownTotal = null;
-  if (first.total) knownTotal = Number(first.total.replace(/[^\d]/g, ''));
+  // ── Rewind to the top of the virtualised list BEFORE walking it ──────────
+  // Kendo renders only the window at the current scroll offset, so a walk
+  // that starts wherever the panel happened to be parked silently SKIPS
+  // every trade above it: on the captain's 149-trade run the panel was
+  // parked at the bottom, the walk saw rows 10→1 and stopped at the
+  // bottom edge, and the tool reported success:true with 10 of 149 trades.
+  // Scrolling to 0 first makes the walk cover the whole list deterministically.
+  // The position is restored when the harvest ends (see below).
+  const scrollTo = async (targetTop) => evaluate(`
+    (function() {
+      var shell = document.querySelector('[class*="reportShell-" i]');
+      if (!shell) return null;
+      var table = null;
+      var tables = shell.querySelectorAll('table');
+      for (var i = 0; i < tables.length; i++) {
+        if (/Trade number/i.test((tables[i].querySelector('thead') || tables[i]).textContent)) { table = tables[i]; break; }
+      }
+      if (!table) return null;
+      var sc = table;
+      while (sc && sc !== shell) {
+        if (sc.scrollHeight > sc.clientHeight + 4) break;
+        sc = sc.parentElement;
+      }
+      if (!sc) return null;
+      var prev = sc.scrollTop;
+      sc.scrollTop = ${Math.max(0, Number(targetTop) || 0)};
+      sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+      return { prev: prev, top: sc.scrollTop, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight };
+    })()
+  `);
 
   let scroller = first.scroll;
+  let rewinded = false;
+  if (scroller && scroller.top > 4) {
+    const rew = await scrollTo(0);
+    if (rew) {
+      rewinded = true;
+      // Kendo re-renders the top window lazily; give it a moment, then read
+      // the fresh window rather than trusting the pre-scroll scrape.
+      await new Promise(r => setTimeout(r, 500));
+      const topRead = await scrape();
+      if (topRead && topRead.ok === true && !topRead.empty) {
+        ingest(topRead.rows);
+        scroller = topRead.scroll || scroller;
+      }
+    }
+  }
+
+  // The panel's own trade count is NOT in the trade list's DOM (its heading
+  // is followed by the column headers, and any number after it is a trade
+  // number — reading it there reported trade_count:10 on a 149-trade run).
+  // The authoritative count is the trade-count card on the summary tab, so
+  // read it via readDeepStats: it drives BOTH the completeness contract and
+  // the early stop, and it is the number the cold-stats read also reports.
+  let knownTotal = null;
+  const stats = await readDeepStats({ wait: false, _deps });
+  if (stats.success && stats.trade_count) {
+    const n = Number(String(stats.trade_count).replace(/[^\d]/g, ''));
+    if (Number.isFinite(n) && n > 0) knownTotal = n;
+  }
+
   let guard = 0;
   const MAX_SCROLLS = 400; // hard cap so a mis-detected scroller can't hang.
   while (scroller && guard < MAX_SCROLLS) {
-    const full = knownTotal && Object.keys(collected).length >= knownTotal;
-    if (full || Object.keys(collected).length >= cap) break;
+    // Stop only when the harvest is KNOWN complete: the panel's own total
+    // was read AND every trade in it has been collected. Reaching `cap` is
+    // also a stop, but it is reported as an incomplete harvest below — a
+    // capped read is not a complete one.
+    const atTotal = knownTotal && Object.keys(collected).length >= knownTotal;
+    if (atTotal || Object.keys(collected).length >= cap) break;
     // Scroll one viewport down and re-read.
     await evaluate(`
       (function() {
@@ -1061,6 +1210,12 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
     guard++;
   }
 
+  // Restore the user's scroll position so a read does not leave their panel
+  // scrolled somewhere else (the harvest walked the whole list).
+  if (rewinded) {
+    await scrollTo(Number(first.scroll?.top || 0));
+  }
+
   const trades = order
     .map((id) => collected[id])
     .slice(0, cap)
@@ -1072,18 +1227,52 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
       return out;
     });
 
+  // ── Completeness contract ───────────────────────────────────────────────
+  // A silently short harvest is the dangerous failure class: 83 of 149 rows
+  // returned with success:true reads as "the whole list is here". Every
+  // result now states, explicitly, whether the harvest is complete and —
+  // when it is not — how many trades the panel reports, how many were
+  // collected, how many are missing, and why.
+  const harvested = Object.keys(collected).length;
+  const complete = knownTotal ? harvested >= knownTotal : null;
+  const missing = complete === true ? 0 : Math.max(0, (knownTotal || harvested) - harvested);
+
+  // `complete: null` means the panel never reported a total, so the harvest
+  // cannot be proven complete — it is reported as UNVERIFIED, never as
+  // complete, and `note` says so.
+  let note;
+  let incompleteReason = null;
+  if (harvested >= cap && (knownTotal === null || harvested < knownTotal)) {
+    incompleteReason = 'max_trades cap reached';
+  } else if (complete === null) {
+    incompleteReason = 'the panel did not report a total trade count, so completeness could not be verified';
+  } else if (complete === false) {
+    incompleteReason = 'the scroll/collect loop stopped before every trade was read';
+  }
+  if (incompleteReason) {
+    note = `INCOMPLETE harvest: collected ${harvested} of ${knownTotal ?? 'unknown'} trade(s) (${missing} missing) — ${incompleteReason}. ` +
+      'Pass a larger max_trades (or open the trade list and scroll it) to read the rest; do not treat this list as the full trade set.';
+  } else if (complete === true) {
+    note = `Complete harvest: all ${harvested} trade(s) reported by the panel were collected from the virtualised trade list.`;
+  }
+
   return {
     success: true,
     deep: first.deep,
     mode: first.mode,
     source: 'dom',
-    trade_count: knownTotal || trades.length,
+    trade_count: knownTotal || harvested,
     collected: trades.length,
+    unique_collected: harvested,
+    complete,
+    complete_source: complete === null ? 'unverified' : 'panel_trade_count',
+    expected_trades: knownTotal,
+    missing_trades: missing,
+    incomplete_reason: incompleteReason,
+    max_trades_cap: cap,
     headers: first.headers || [],
     trades,
-    note: knownTotal && knownTotal > trades.length
-      ? `collected ${trades.length} of ${knownTotal} (cap ${cap}); scroll the panel to read the rest.`
-      : undefined,
+    note,
   };
 }
 

@@ -32,12 +32,25 @@ function classify(expr) {
   return 'rangeBtn';
 }
 
+/**
+ * A scratch answer whose DISPLAYED range does NOT match the requested range,
+ * so exercising the calendar path requires an explicit range difference.
+ * The same-range short-circuit in setDeepBacktestRange reads the header via
+ * readDeepStats, so a same-range scratch answer would (correctly) short-circuit
+ * the calendar walk before it could reach its failure branches.
+ */
+const OTHER_RANGE = 'Feb 11, 2010 — Nov 27, 2026';
+const otherRangeScratch = (overrides = {}) => ({
+  ok: true, deep: true, mode: 'deep', range: OTHER_RANGE,
+  key_stats: { 'Total PnL': '1.00USD' }, analysis_cards: {}, trade_count: '149',
+  recomputing: false, source: 'dom',
+  ...overrides,
+});
+
 /** Default answers for a clean run. Individual tests override specific tags. */
 function baseAnswers(overrides = {}) {
   return {
-    scratch: { ok: true, deep: true, mode: 'deep', range: 'Jan 1, 2024 — Dec 31, 2024',
-      key_stats: { 'Total PnL': '1.00USD' }, analysis_cards: {}, trade_count: '10',
-      recomputing: false, source: 'dom' },
+    scratch: otherRangeScratch(),
     tabswitch: { ok: true, x: 1, y: 1, dpr: 1 },
     inputsProbe: 2,
     anchor: { ok: true },
@@ -154,8 +167,14 @@ describe('core/strategy.js — smoke', () => {
     // shownMonth returns the month each date needs, so no arrow walking
     // happens. readDeepStats's scratch() is served a settled snapshot; two
     // identical reads satisfy the "stats settled" exit condition.
+    //
+    // The FIRST scratch read is the pre-walk snapshot whose displayed range
+    // must DIFFER from the request (otherwise the same-range short-circuit
+    // correctly turns this into a no-op and the calendar path is skipped);
+    // every later read is the post-commit state showing the new range.
     const requested = ['2024-01-01', '2024-12-31'];
     let pickIdx = 0;
+    let scratchCount = 0;
     installCdpMocks({
       evaluate: async (expr) => {
         const tag = classify(expr);
@@ -166,6 +185,11 @@ describe('core/strategy.js — smoke', () => {
         }
         if (tag === 'inputsProbe') return 2;
         const a = baseAnswers();
+        if (tag === 'scratch') {
+          return scratchCount++ === 0
+            ? a[tag]
+            : { ...a[tag], range: 'Jan 1, 2024 — Dec 31, 2024' };
+        }
         return a[tag] ?? undefined;
       },
       getClient: noopClient,
@@ -178,6 +202,75 @@ describe('core/strategy.js — smoke', () => {
     assert.match(r.display_range, /2024/);
     assert.equal(typeof r.evidence.stats_moved, 'boolean');
     assert.ok(r.evidence.before && r.evidence.after);
+  });
+
+  it('test_setDeepBacktestRange_smoke_same_range_is_a_verified_noop', async () => {
+    // THE DEFECT THIS LOCKS: requesting the range the panel already displays
+    // is not an error. The calendar walk could never change it and failed at
+    // the still-disabled Select button, reporting "the requested dates are
+    // outside the available chart range" — false for dates that are valid
+    // and already active. Detect it from the panel header and short-circuit.
+    const SAME = '2024-01-01';
+    installCdpMocks({
+      evaluate: async (expr) => {
+        const tag = classify(expr);
+        if (tag === 'shownMonth') return { year: 2024, month: 1, arrow: 'stub' };
+        if (tag === 'inputsProbe') return 2;
+        // The panel DISPLAYS the requested range (both endpoints present).
+        if (tag === 'scratch') {
+          return { ok: true, deep: true, mode: 'deep', range: 'Jan 1, 2024 — Dec 31, 2024',
+            key_stats: { 'Total PnL': '1.00USD' }, analysis_cards: {}, trade_count: '10',
+            recomputing: false, source: 'dom' };
+        }
+        const a = baseAnswers();
+        return a[tag] ?? undefined;
+      },
+      getClient: noopClient,
+    });
+    const r = await strategy.setDeepBacktestRange({ from: SAME, to: '2024-12-31' });
+    assert.equal(r.success, true);
+    assert.equal(r.noop, true);
+    assert.equal(r.stats_moved, false);
+    // The explanation must say nothing changed, never blame the dates.
+    assert.match(String(r.note), /already (displays|active)/i);
+    assert.doesNotMatch(String(r.note), /outside the available chart range/);
+    assert.equal(r.evidence.stats_moved, false);
+  });
+
+  it('test_setDeepBacktestRange_smoke_never_claims_noop_without_reading_the_panel', async () => {
+    // An unverifiable range is NOT a no-op: a claimed no-op that was never
+    // verified is the false-success class. With the panel unreadable the
+    // calendar walk must proceed and surface its REAL error/stage.
+    // shownMonth advances a month per call so the arrow walk converges on
+    // the requested end month and the submit probe can report Select disabled.
+    let monthCursor = { year: 2024, month: 1 };
+    const nextMonth = () => {
+      const cur = { ...monthCursor };
+      monthCursor = monthCursor.month === 12
+        ? { year: monthCursor.year + 1, month: 1 }
+        : { year: monthCursor.year, month: monthCursor.month + 1 };
+      return { ...cur, arrow: 'stub' };
+    };
+    installCdpMocks({
+      evaluate: async (expr) => {
+        const tag = classify(expr);
+        if (tag === 'shownMonth') return nextMonth();
+        if (tag === 'inputsProbe') return 2;
+        // readDeepStats cannot read the header → the short-circuit must not fire.
+        if (tag === 'scratch') return { ok: false, error: 'panel_not_open' };
+        const a = baseAnswers({
+          submitProbe: { from: '2024-01-01', to: '2026-11-27', hasSelect: true, selected: false, selectText: 'Select' },
+        });
+        return a[tag] ?? undefined;
+      },
+      getClient: noopClient,
+    });
+    const r = await strategy.setDeepBacktestRange({ from: '2024-01-01', to: '2026-11-27' });
+    assert.notEqual(r.noop, true);
+    assert.equal(r.success, false);
+    // The genuine failure path keeps its real error and stage.
+    assert.equal(r.stage, 'select-disabled');
+    assert.match(String(r.error), /outside the available chart range/);
   });
 });
 /** Mock answers for the read/write tools (R1/R6/R3/R4). */
@@ -251,13 +344,18 @@ describe('core/strategy.js — deep reads (smoke)', () => {
   // ── R3 — strategy_get_deep_trades ────────────────────────────────
 
   it('test_getDeepTrades_smoke_empty_table', async () => {
+    // A zero-trade range is a valid answer, but completeness is only claimed
+    // when the panel's trade-count read AGREES (here it reports 0).
     installCdpMocks({
       evaluate: async (expr) => {
         const flat = expr.replace(/\s+/g, ' ');
         if (flat.includes('sc.scrollTop = Math.min')) return true;
         if (flat.includes('Trade number')) {
           return { ok: true, deep: true, mode: 'deep', rows: [], empty: true,
-            headers: [], total: null, scroll: null, source: 'dom' };
+            headers: [], scroll: null, source: 'dom' };
+        }
+        if (flat.includes('__findPanel')) {
+          return { ...readAnswers.scratch, range: 'Jan 1, 2024 — Jan 31, 2024', trade_count: '0' };
         }
         return readAnswers[classify(expr)];
       },
@@ -268,6 +366,32 @@ describe('core/strategy.js — deep reads (smoke)', () => {
     assert.equal(r.empty, true);
     assert.equal(r.trade_count, 0);
     assert.deepEqual(r.trades, []);
+    assert.equal(r.complete, true);
+  });
+
+  it('test_getDeepTrades_smoke_empty_table_without_a_confirmed_total_is_unverified', async () => {
+    // An empty table while the panel reports trades (mid-recompute) must NOT
+    // be reported as a complete zero-trade harvest.
+    installCdpMocks({
+      evaluate: async (expr) => {
+        const flat = expr.replace(/\s+/g, ' ');
+        if (flat.includes('sc.scrollTop = Math.min')) return true;
+        if (flat.includes('Trade number')) {
+          return { ok: true, deep: true, mode: 'deep', rows: [], empty: true,
+            headers: [], scroll: null, source: 'dom' };
+        }
+        if (flat.includes('__findPanel')) {
+          return { ...readAnswers.scratch, range: 'Feb 11, 2010 — Nov 27, 2026', trade_count: '149' };
+        }
+        return readAnswers[classify(expr)];
+      },
+      getClient: noopClient,
+    });
+    const r = await strategy.getDeepTrades({ max_trades: 25 });
+    assert.equal(r.success, true);
+    assert.equal(r.empty, true);
+    assert.notEqual(r.complete, true);
+    assert.match(String(r.note), /did not confirm|mid-recompute/i);
   });
 
   it('test_getDeepTrades_smoke_returns_rows_with_headers', async () => {
@@ -280,7 +404,10 @@ describe('core/strategy.js — deep reads (smoke)', () => {
           return { ok: true, deep: true, mode: 'deep', empty: false,
             headers: ['Trade number', 'Type', 'Net PnL'],
             rows: [['1', 'Long', '10.00USD'], ['2', 'Short', '-5.00USD']],
-            scroll: null, total: '2', source: 'dom' };
+            scroll: null, source: 'dom' };
+        }
+        if (flat.includes('__findPanel')) {
+          return { ...readAnswers.scratch, trade_count: '2' };
         }
         return readAnswers[classify(expr)];
       },
@@ -320,8 +447,12 @@ describe('core/strategy.js — deep reads (smoke)', () => {
           return { ok: true, deep: true, mode: 'deep', empty: nums.length === 0,
             headers: ['Trade number', 'Type', 'Net PnL'],
             rows: nums.map((n) => [String(n), 'Long', '1.00USD']),
-            total: '6', source: 'dom',
+            source: 'dom',
             scroll: { top: 0, height: 12, scrollHeight: 40 } };
+        }
+        if (flat.includes('__findPanel')) {
+          // The panel's authoritative trade count (trade-count card): 6.
+          return { ...readAnswers.scratch, trade_count: '6' };
         }
         return readAnswers[classify(expr)];
       },
@@ -335,7 +466,105 @@ describe('core/strategy.js — deep reads (smoke)', () => {
     // The overlapping windows must not lose or duplicate a trade.
     assert.deepEqual(ids, [1, 2, 3, 4, 5, 6]);
     assert.equal(r.trade_count, 6);
+    // A complete harvest says so out loud.
+    assert.equal(r.complete, true);
+    assert.equal(r.missing_trades, 0);
+    assert.equal(r.incomplete_reason, null);
+    assert.match(String(r.note), /Complete harvest/);
     assert.ok(scrapeCount >= 2, 'expected the scroll loop to re-scrape at least once');
+  });
+
+  it('test_getDeepTrades_smoke_reports_an_incomplete_harvest_loudly', async () => {
+    // THE DEFECT THIS LOCKS: a virtualised harvest that collects fewer rows
+    // than the panel reports must NOT read as complete. success stays true
+    // (the read worked), but complete:false names the gap and its reason.
+    installCdpMocks({
+      evaluate: async (expr) => {
+        const flat = expr.replace(/\s+/g, ' ');
+        if (flat.includes('sc.scrollTop = Math.min')) return true;
+        if (flat.includes('Trade number')) {
+          // The panel is parked at the BOTTOM: only the last window
+          // (trades 10→1) is in the DOM, and it reports no scrollable
+          // container, so the walk has nowhere to go. 10 rows collected
+          // against a panel total of 149 must be flagged, not hidden.
+          return { ok: true, deep: true, mode: 'deep', empty: false,
+            headers: ['Trade number', 'Type', 'Net PnL'],
+            rows: [10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => [String(n) + 'Long', 'Exit | Entry', '1.00USD']),
+            scroll: null, source: 'dom' };
+        }
+        if (flat.includes('__findPanel')) {
+          // The panel's authoritative trade count: 149 (not the row number
+          // the old footer-regex scraped out of the trade list).
+          return { ...readAnswers.scratch, range: 'Jan 1, 2015 — Jun 30, 2016', trade_count: '149' };
+        }
+        return readAnswers[classify(expr)];
+      },
+      getClient: noopClient,
+    });
+    const r = await strategy.getDeepTrades({ max_trades: 500 });
+    assert.equal(r.success, true);
+    assert.equal(r.trade_count, 149);
+    assert.equal(r.collected, 10);
+    assert.equal(r.complete, false);
+    assert.equal(r.expected_trades, 149);
+    assert.equal(r.missing_trades, 139);
+    assert.ok(r.incomplete_reason, 'an incomplete harvest states why');
+    assert.match(String(r.note), /INCOMPLETE harvest/);
+    // The de-dupe itself was never wrong — every collected id is unique.
+    const ids = r.trades.map((t) => t['Trade_number']);
+    assert.equal(new Set(ids).size, ids.length);
+  });
+
+  it('test_getDeepTrades_smoke_rewinds_before_walking_the_virtualised_list', async () => {
+    // The window Kendo renders FOLLOWS the scroll offset, so a walk that
+    // starts where the panel happens to be parked silently skips everything
+    // above it. A panel parked at the bottom must still yield the full set.
+    //
+    // The scrape reads rows for the container's CURRENT scrollTop, so the
+    // mock can model the rewind: the first scrape is served the parked
+    // position, and after the rewind expression the window moves to the top.
+    let scrollTop = 14000;
+    const SCROLLER = { height: 500, scrollHeight: 14776 };
+    const rowAt = (top) => (top >= 13900
+      ? [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+      : (top <= 1200
+        ? [149, 148, 147, 146, 145, 144, 143, 142, 141, 140]
+        : [105, 104, 103, 102, 101, 100, 99, 98, 97, 96]));
+    installCdpMocks({
+      evaluate: async (expr) => {
+        const flat = expr.replace(/\s+/g, ' ');
+        if (flat.includes('sc.scrollTop = Math.min(sc.scrollHeight, sc.scrollTop')) {
+          scrollTop = Math.min(SCROLLER.scrollHeight, scrollTop + SCROLLER.height * 2);
+          return true;
+        }
+        if (flat.includes('var prev = sc.scrollTop;')) {
+          // The rewind / restore helper: jump straight to a fixed offset.
+          const m = flat.match(/sc\.scrollTop = (\d+);/);
+          scrollTop = m ? Math.min(SCROLLER.scrollHeight, Number(m[1])) : scrollTop;
+          return { prev: 14000, top: scrollTop, scrollHeight: SCROLLER.scrollHeight, clientHeight: SCROLLER.height };
+        }
+        if (flat.includes('Trade number')) {
+          const nums = rowAt(scrollTop);
+          return { ok: true, deep: true, mode: 'deep', empty: false,
+            headers: ['Trade number', 'Type', 'Net PnL'],
+            rows: nums.map((n) => [String(n) + 'Long', 'Exit | Entry', '1.00USD']),
+            scroll: { top: scrollTop, height: SCROLLER.height, scrollHeight: SCROLLER.scrollHeight },
+            source: 'dom' };
+        }
+        if (flat.includes('__findPanel')) {
+          return { ...readAnswers.scratch, range: 'Jan 1, 2015 — Jun 30, 2016', trade_count: '149' };
+        }
+        return readAnswers[classify(expr)];
+      },
+      getClient: noopClient,
+    });
+    const r = await strategy.getDeepTrades({ max_trades: 5000 });
+    assert.equal(r.success, true);
+    // Without the rewind the harvest would be the 10 parked-bottom rows.
+    assert.ok(r.unique_collected > 10, 'the rewind must widen the harvest beyond the parked window');
+    const ids = r.trades.map((t) => Number(String(t['Trade_number']).replace('Long', '')));
+    assert.ok(ids.includes(149), 'the FIRST trade is reachable after the rewind');
+    assert.ok(ids.includes(1), 'the LAST trade is still reachable');
   });
 
   // ── R4 — strategy_set_broker_settings ─────────────────────────────
