@@ -923,6 +923,29 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
   const { evaluate } = _resolve(_deps);
   const cap = Math.max(1, Math.min(Number(max_trades) || 500, 5000));
 
+  // Step 0 — read the panel's authoritative trade count BEFORE touching the
+  // tabs. The trade list's own DOM carries no total (its heading is followed
+  // by the column headers, so any number after it is a TRADE number — the old
+  // regex read "10Long" off the first visible row and called it the total),
+  // so the count comes from the trade-count card on the SUMMARY tab.
+  //
+  // ORDER MATTERS: readDeepStats() clicks the summary tab (icon 0) to scrape
+  // its cards, and TradingView DESTROYS the trade table while the summary tab
+  // is up (verified live: after readDeepStats the panel has 3 tables and none
+  // of them is the trade list). Reading the count afterwards therefore leaves
+  // the harvest with an empty table and a loop that instantly reports
+  // "complete" — so the count is read first, and the trade-list tab is
+  // (re)selected below, after it.
+  // `null` means "no total available" (completeness UNVERIFIED); a real 0
+  // is a legitimate answer — a range with zero closed trades — so the guard
+  // accepts 0 and only rejects an unreadable/blank count.
+  let knownTotal = null;
+  const stats = await readDeepStats({ wait: false, _deps });
+  if (stats.success && stats.trade_count !== null && stats.trade_count !== undefined && String(stats.trade_count).trim() !== '') {
+    const n = Number(String(stats.trade_count).replace(/[^\d]/g, ''));
+    if (Number.isFinite(n)) knownTotal = n;
+  }
+
   // Step 1 — switch the panel to the trade-list tab. The two unlabeled icon
   // tabs in the header: index 0 = performance/summary, index 1 = trade list.
   // Use a real mouse event at the tab's centre so the panel's React handler
@@ -1052,15 +1075,8 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
     // Zero rows is a valid answer, but only claim completeness when the
     // panel agrees the current range really has no trades — an empty table
     // while a deep run is recomputing is a mid-refresh artifact, not a
-    // zero-trade range.
-    let emptyTotal = null;
-    try {
-      const st = await readDeepStats({ wait: false, _deps });
-      if (st.success && st.trade_count) {
-        const n = Number(String(st.trade_count).replace(/[^\d]/g, ''));
-        if (Number.isFinite(n)) emptyTotal = n;
-      }
-    } catch { /* the completeness fields below degrade to unverified */ }
+    // zero-trade range. `knownTotal` was read before the tab switch (Step 0).
+    const emptyTotal = knownTotal;
     const emptyComplete = emptyTotal === null ? null : emptyTotal === 0;
     return {
       success: true,
@@ -1149,18 +1165,10 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
     }
   }
 
-  // The panel's own trade count is NOT in the trade list's DOM (its heading
-  // is followed by the column headers, and any number after it is a trade
-  // number — reading it there reported trade_count:10 on a 149-trade run).
-  // The authoritative count is the trade-count card on the summary tab, so
-  // read it via readDeepStats: it drives BOTH the completeness contract and
-  // the early stop, and it is the number the cold-stats read also reports.
-  let knownTotal = null;
-  const stats = await readDeepStats({ wait: false, _deps });
-  if (stats.success && stats.trade_count) {
-    const n = Number(String(stats.trade_count).replace(/[^\d]/g, ''));
-    if (Number.isFinite(n) && n > 0) knownTotal = n;
-  }
+  // `knownTotal` was read BEFORE the tab switch (see Step 0): readDeepStats
+  // switches the panel to the summary tab, which destroys the trade table, so
+  // reading it here would empty the harvest mid-collection. Its early-stop
+  // and the completeness contract both run against that value.
 
   let guard = 0;
   const MAX_SCROLLS = 400; // hard cap so a mis-detected scroller can't hang.
@@ -1216,8 +1224,25 @@ export async function getDeepTrades({ max_trades = 500, _deps } = {}) {
     await scrollTo(Number(first.scroll?.top || 0));
   }
 
-  const trades = order
-    .map((id) => collected[id])
+  // The panel lists trades NEWEST-FIRST (149 → 1), and the harvest ingests
+  // in scroll order, so the raw collection order depends on where the
+  // container was parked when the read started. Re-derive the panel's own
+  // ordering from the trade numbers (the column-0 values are "<n>Long",
+  // highest number first) so the output order is the panel's regardless of
+  // the starting scroll position. Rows whose number is not numeric keep
+  // their ingest order at the end.
+  const ordered = order.filter((id) => collected[id]).map((id) => collected[id]);
+  const numeric = [];
+  const other = [];
+  ordered.forEach((row, i) => {
+    const n = Number(String(row[0] || '').replace(/[^\d]/g, ''));
+    if (Number.isFinite(n)) numeric.push({ n, row });
+    else other.push({ n: -Infinity, row, i });
+  });
+  numeric.sort((a, b) => b.n - a.n);
+
+  const trades = [...numeric, ...other]
+    .map((e) => e.row)
     .slice(0, cap)
     .map((row) => {
       const out = {};

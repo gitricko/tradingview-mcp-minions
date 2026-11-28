@@ -47,7 +47,7 @@ export function registerStrategyTools(server) {
 
   server.tool(
     'strategy_get_deep_trades',
-    'Read the per-trade table on the Strategy Tester "List of trades" tab, scrolling and de-duplicating the virtualised rows (only ~12 of N rows are in the DOM at a time). Works in both deep and standard mode and reports which. The empty-table case returns trade_count: 0 with a note, not an error. max_trades caps how many rows are returned (default 500). Requires the Strategy Tester panel to be open.',
+    'Read the per-trade table on the Strategy Tester "List of trades" tab, scrolling and de-duplicating the virtualised rows (only ~12 of N rows are in the DOM at a time). Rewinds the table to the top before walking it, so the harvest starts at the first trade rather than wherever the panel was parked. Every result reports completeness explicitly: complete (true/false/null=unverified because no panel total was available), expected_trades, missing_trades and incomplete_reason, so a short harvest is never silently success:true. max_trades caps how many rows are returned (default 500, capped at 5000) and reaching the cap is reported as an incomplete harvest. Works in both deep and standard mode and reports which. Requires the Strategy Tester panel to be open.',
     {
       max_trades: z.coerce.number().optional().describe('Maximum trades to return (default 500, capped at 5000)'),
     },

@@ -416,8 +416,11 @@ describe('core/strategy.js — deep reads (smoke)', () => {
     const r = await strategy.getDeepTrades({ max_trades: 25 });
     assert.equal(r.success, true);
     assert.equal(r.trades.length, 2);
-    assert.equal(r.trades[0]['Trade number'], '1');
-    assert.equal(r.trades[1]['Net PnL'], '-5.00USD');
+    // The panel's own order is NEWEST-FIRST, so trade 2 precedes trade 1
+    // regardless of the order the rows were scraped in.
+    assert.equal(r.trades[0]['Trade number'], '2');
+    assert.equal(r.trades[0]['Net PnL'], '-5.00USD');
+    assert.equal(r.trades[1]['Trade number'], '1');
     // Every row must carry the full header set — a shifted column is a bug.
     for (const h of r.headers) assert.ok(Object.prototype.hasOwnProperty.call(r.trades[0], h));
   });
@@ -565,6 +568,9 @@ describe('core/strategy.js — deep reads (smoke)', () => {
     const ids = r.trades.map((t) => Number(String(t['Trade_number']).replace('Long', '')));
     assert.ok(ids.includes(149), 'the FIRST trade is reachable after the rewind');
     assert.ok(ids.includes(1), 'the LAST trade is still reachable');
+    // The output is the panel's own NEWEST-FIRST order, not the ingest
+    // (scroll) order, so a mid-list start cannot reorder the result.
+    assert.deepEqual(ids, [...ids].sort((a, b) => b - a));
   });
 
   // ── R4 — strategy_set_broker_settings ─────────────────────────────
