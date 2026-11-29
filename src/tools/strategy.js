@@ -37,10 +37,22 @@ export function registerStrategyTools(server) {
 
   server.tool(
     'strategy_get_equity_summary',
-    'Read the equity chart legend numbers (Cumulative P&L / Buy & hold / Margin calls) from the Strategy Tester panel. The equity CURVE is canvas-rendered and has no readable data surface, so this tool returns only the legend values, never a point series. Reports the mode (deep/standard) it observed. Requires the Strategy Tester panel to be open.',
+    'Read the equity chart legend numbers (Cumulative P&L / Buy & hold / Margin calls) from the Strategy Tester panel as plain text. The legend shows the value under the current cursor position, so it is a spot read, not a time-stamped series — for the full equity curve point series use strategy_get_deep_equity_curve. Reports the mode (deep/standard) it observed. Requires the Strategy Tester panel to be open.',
     {},
     async () => {
       try { return jsonResult(await core.getEquitySummary()); }
+      catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    }
+  );
+
+  server.tool(
+    'strategy_get_deep_equity_curve',
+    'Read the Strategy Tester Performance-tab equity curve as a TIME-STAMPED point series for the Premium deep backtest. The canvas itself carries no DOM data, but the backtest report object feeding it lives in the panel\'s React hook state; this tool walks that state and returns each point as {time_ms, value, high, low} (value = cumulative P&L at that bar, high/low = bar P&L excursion), plus net_profit, buy_and_hold_return, currency, the backtest date range, and the observed mode (deep/standard). The last point\'s value reconciles with the deep-run Total PnL, so this is the curve, not a summary. If the report hook is genuinely unreachable in the running build, the tool never fabricates or pixel-reads a series — it returns curve_available:false with the DOM legend values and an explicit note that the point series is unavailable. max_points caps the series returned (default 500, hard cap 5000); truncation is reported via equity_total_points / equity_truncated, and equity_last_ms / equity_last_value always carry the full series end (the deep-run total) unclipped so a capped window is never mistaken for the final equity of the curve. Requires the Strategy Tester panel to be open.',
+    {
+      max_points: z.coerce.number().optional().describe('Maximum equity points to return (default 500, capped at 5000). When the curve is longer, the result is truncated and says so.'),
+    },
+    async ({ max_points }) => {
+      try { return jsonResult(await core.getDeepEquityCurve({ max_points })); }
       catch (err) { return jsonResult({ success: false, error: err.message }, true); }
     }
   );

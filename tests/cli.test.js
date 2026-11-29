@@ -302,9 +302,21 @@ describe('CLI — strategy subcommands', () => {
   it('strategy --help lists every deep-surface subcommand', () => {
     const { stdout, exitCode } = run(['strategy', '--help']);
     assert.equal(exitCode, 0);
-    for (const sub of ['deep-stats', 'deep-trades', 'equity-summary', 'broker-settings', 'set-deep-bt-range']) {
+    for (const sub of ['deep-stats', 'deep-trades', 'equity-summary', 'deep-equity-curve', 'broker-settings', 'set-deep-bt-range']) {
       assert.ok(stdout.includes(sub), `expected ${sub} in the strategy help`);
     }
+  });
+
+  it('strategy deep-equity-curve reaches the CDP probe', () => {
+    const { stderr, exitCode } = run(['strategy', 'deep-equity-curve'], { ...DEAD, timeout: 30000 });
+    assert.equal(exitCode, 2, 'an unreachable CDP endpoint must exit 2');
+    assert.match(stderr, /CDP connection failed/);
+  });
+
+  it('strategy deep-equity-curve --help documents the max-points cap', () => {
+    const { stdout, exitCode } = run(['strategy', 'deep-equity-curve', '--help']);
+    assert.equal(exitCode, 0);
+    assert.match(stdout, /--max/);
   });
 
   it('strategy deep-stats reaches the CDP probe (routing, not a bad subcommand)', () => {

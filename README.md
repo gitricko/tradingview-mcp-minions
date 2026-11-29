@@ -217,7 +217,7 @@ tv replay start/step/stop/status/autoplay/trade/set-resolution
 tv stream quote/bars/values/lines/labels/tables/all
 tv ui click/keyboard/hover/scroll/find/type/panel/fullscreen/mouse/dismiss/dialogs
 tv hotlist / screener / news / snapshot
-tv strategy set-deep-bt-range/deep-stats/deep-trades/equity-summary/broker-settings
+tv strategy set-deep-bt-range/deep-stats/deep-trades/equity-summary/deep-equity-curve/broker-settings
 tv screenshot / discover / ui-state / range / scroll
 ```
 
@@ -302,11 +302,12 @@ The `strategy_*` tools scrape the **panel DOM** and tag which mode they observed
 | `data_get_strategy_results` | Strategy performance metrics (net profit, win rate, drawdown, etc.) — **standard backtest only**; for a deep range use `strategy_read_deep_stats` |
 | `data_get_strategy_info` | Active strategy name + Strategy Tester date range — sanity-check before reading metrics |
 | `data_get_trades` | Individual trade list with entry/exit, P&L per trade — **standard only** (capped); deep panel trades → `strategy_get_deep_trades` |
-| `data_get_equity` | Equity curve data points — **standard only**; deep panel figure → `strategy_get_equity_summary` |
+| `data_get_equity` | Equity curve data points — **standard only**; deep panel figure → `strategy_get_deep_equity_curve` |
 | `strategy_set_deep_bt_range` | Set the Deep Backtesting date range via the Strategy Tester calendar picker |
 | `strategy_read_deep_stats` | Deep/standard performance stats (profit, drawdown, profit factor, win%, trade count) read from the panel DOM, with the observed mode and date range |
 | `strategy_get_deep_trades` | Individual trade list from the panel's List of trades tab (deep or standard, virtualised scroll/collect) |
-| `strategy_get_equity_summary` | Equity-chart legend numbers (cumulative P&L, buy & hold, margin calls) — legend only, the curve points are canvas-rendered |
+| `strategy_get_equity_summary` | Equity-chart legend numbers (cumulative P&L, buy & hold, margin calls) — a plain-text spot read at the cursor, not a time-stamped series |
+| `strategy_get_deep_equity_curve` | The deep-backtest equity curve as a time-stamped point series ({time_ms, value, high, low} per bar) read from the panel's backtest report state; reports truncation and, if the report is unreachable, returns the legend with curve_available:false rather than inventing points |
 | `strategy_set_broker_settings` | Write Strategy Tester broker settings (initial capital, order size, pyramiding, commission, leverage, slippage) with read-back confirmation |
 
 ### News & Signals

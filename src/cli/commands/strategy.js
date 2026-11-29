@@ -2,7 +2,7 @@ import { register } from '../router.js';
 import * as core from '../../core/strategy.js';
 
 register('strategy', {
-  description: 'Strategy Tester deep-backtest surface (panel DOM reads + broker settings)',
+  description: 'Strategy Tester deep-backtest surface (panel DOM reads + equity curve + broker settings)',
   subcommands: new Map([
     ['deep-stats', {
       description: 'Read panel key stats / performance cards / trade count (deep OR standard — reports which mode it read)',
@@ -19,8 +19,15 @@ register('strategy', {
       handler: (opts) => core.getDeepTrades({ max_trades: opts.max ? Number(opts.max) : undefined }),
     }],
     ['equity-summary', {
-      description: 'Read the equity-chart LEGEND numbers (cumulative P&L / buy & hold / margin calls) — not the curve',
+      description: 'Read the equity-chart LEGEND numbers (cumulative P&L / buy & hold / margin calls) — a spot read, not the curve',
       handler: () => core.getEquitySummary(),
+    }],
+    ['deep-equity-curve', {
+      description: 'Read the Performance-tab equity curve as a time-stamped point series from the deep backtest report (value/high/low per bar); reports truncation, never fabricates when unavailable',
+      options: {
+        max: { type: 'string', short: 'n', description: 'Max equity points to return (default 500, capped at 5000)' },
+      },
+      handler: (opts) => core.getDeepEquityCurve({ max_points: opts.max ? Number(opts.max) : undefined }),
     }],
     ['broker-settings', {
       description: 'Write broker settings (capital, order size, pyramiding, commission, leverage, slippage) with read-back',

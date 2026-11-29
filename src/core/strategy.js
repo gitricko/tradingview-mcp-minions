@@ -804,11 +804,11 @@ export async function readDeepStats({ wait = false, wait_timeout_ms = 45000, wai
 // ---------------------------------------------------------------------------
 
 /**
- * The equity chart is canvas-rendered, so the POINT SERIES is not exposed
- * anywhere (no `_reportData.equity`/`curve`, no data-bearing SVG paths, no
- * `window.LightweightCharts`). Only the canvas LEGEND carries DOM text:
- * Cumulative P&L, Buy & hold, Margin calls. This exposes exactly those
- * numbers and says so — it is deliberately NOT an equity curve read.
+ * The equity chart is canvas-rendered, so the LEGEND is the only plain-text
+ * surface: Cumulative P&L, Buy & hold, Margin calls. The point series is
+ * recovered by getDeepEquityCurve() from the report hook the canvas is drawn
+ * from; this tool is the quick legend read. Note the legend shows the value
+ * under the current cursor, so it is a spot read, not a time-stamped curve.
  */
 export async function getEquitySummary({ _deps } = {}) {
   const { evaluate } = _resolve(_deps);
@@ -871,14 +871,199 @@ export async function getEquitySummary({ _deps } = {}) {
     return {
       success: false,
       error: err,
-      note: 'The equity CURVE is canvas-rendered and is deliberately not read here — this tool returns only the legend numbers (Cumulative P&L / Buy & hold / Margin calls).',
+      note: 'The equity point series is canvas-rendered; this tool returns only the legend numbers (Cumulative P&L / Buy & hold / Margin calls). For the full curve, use strategy_get_deep_equity_curve.',
       source: 'dom',
     };
   }
   return {
     success: true,
     ...result,
-    note: 'Legend values only — the equity curve series is canvas-rendered and out of scope for this tool.',
+    note: 'Legend values only — a spot read at the cursor, not a time-stamped curve. For the full equity point series use strategy_get_deep_equity_curve.',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// R5 — strategy_get_deep_equity_curve (the point series, not just the legend)
+// ---------------------------------------------------------------------------
+
+/**
+ * Read the Performance-tab equity curve POINT SERIES for the Premium deep
+ * backtest. getEquitySummary() above only recovers the chart LEGEND numbers
+ * (cumulative P&L / buy & hold / margin calls) because the curve itself is
+ * canvas-rendered with no data-bearing SVG and no `window.LightweightCharts`.
+ *
+ * The point series IS reachable, though: the panel is a React app, and the
+ * backtest report object the canvas is drawn from lives in a React hook
+ * (useState/useSyncExternalStore) state on a fiber inside the panel's fiber
+ * tree. Walking DOWN from the shell's first `__reactFiber$` (child + sibling,
+ * bounded) finds the hook whose state owns a `cumulativePnl` array — the
+ * same data the canvas renders, including each point's high/low excursion
+ * and the per-trade buy-&-hold series. This is a pure `evaluate()` read:
+ * no canvas pixel decoding, no hover scrape, and no input events to the
+ * panel.
+ *
+ * VERIFIED LIVE (TradingView Desktop 3.5.1, DEEP range Jan 2015 – Jun 2016):
+ *   cumulativePnl[284] points, first .v.v = 0, last .v.v = -6886.19, and the
+ *   last value equals performance.all.netProfit (-6886.19) and the DOM Total
+ *   PnL card to the cent. Computed peak drawdown from the series (9963.07)
+ *   equals performance.maxDrawdown. So the series reconciles exactly with
+ *   the deep-run stats, confirming it is the curve and not a stale cache.
+ *
+ * HONESTY CONTRACT (the brief's requirement): if the report hook cannot be
+ * located (a build where the equity data is not in a React hook state, or
+ * the panel has not finished loading it), this tool does NOT fall back to
+ * pixel-scraping or invent points. It returns the DOM legend values instead
+ * with `curve_available: false`, `legend` populated, and an explicit `note`
+ * stating the point series is unavailable — a caller can never mistake a
+ * summary for a curve. Truncation of a found curve is likewise surfaced via
+ * `equity_total_points` / `equity_truncated` rather than dropped silently.
+ */
+export async function getDeepEquityCurve({ max_points = 500, _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
+  const cap = Math.max(1, Math.min(5000, Number(max_points) || 500));
+  const capStr = String(cap);
+
+  const result = await evaluate(`
+    (function() {
+      try {
+        ${FIND_PANEL_SRC}
+        ${CLEAN_SRC}
+        ${PANEL_TEXT_SRC}
+        var shell = __findPanel();
+        if (!shell) return { ok: false, error: 'panel_not_open' };
+        var text = __panelText(shell);
+        var deep = /(^|\\s)DEEP(\\s|$)/.test(text);
+        var CAP = ${capStr};
+
+        // Locate the React fiber root for the shell: climb the element chain
+        // for the first __reactFiber$ key (React attaches it to the host
+        // node, not the shell div itself).
+        // marker:strategy-report-hook-scan
+        var fiberStart = null;
+        var el = shell;
+        while (el) {
+          var ks = Object.keys(el);
+          for (var i = 0; i < ks.length; i++) {
+            if (ks[i].indexOf('__reactFiber$') === 0) { fiberStart = el[ks[i]]; break; }
+          }
+          if (fiberStart) break;
+          el = el.parentElement;
+        }
+
+        // Descend the fiber subtree (child + sibling, bounded) to find the
+        // hook whose state is the backtest report object (owns cumulativePnl).
+        var MAX_FIBERS = 10000, MAX_HOOKS = 40;
+        var found = null;
+        if (fiberStart) {
+          var queue = [fiberStart];
+          var visited = new Set();
+          while (queue.length && visited.size < MAX_FIBERS) {
+            var f = queue.pop();
+            if (!f || visited.has(f)) continue;
+            visited.add(f);
+            var h = f.memoizedState;
+            for (var d = 0; h && d < MAX_HOOKS; d++) {
+              var v = h.memoizedState;
+              if (v && typeof v === 'object' && !Array.isArray(v) &&
+                  Object.prototype.hasOwnProperty.call(v, 'cumulativePnl')) { found = v; break; }
+              h = h.next;
+            }
+            if (found) break;
+            if (f.child) queue.push(f.child);
+            if (f.sibling) queue.push(f.sibling);
+          }
+        }
+
+        if (!found) {
+          // No report hook in this build / state. Degrade to the DOM legend
+          // (the only readable numbers) and say the curve is unavailable.
+          var legend = {};
+          var rows = shell.querySelectorAll('[class*="legendRow-" i]');
+          for (var r = 0; r < rows.length; r++) {
+            var title = rows[r].querySelector('[class*="title-" i]');
+            if (!title) continue;
+            var L = __clean((title.textContent || '').trim());
+            if (!L) continue;
+            var val = rows[r].querySelector('[class*="value-" i], [class*="legendValue-" i]');
+            var key = (L === 'Cumulative PnL') ? 'cumulative_pnl'
+              : (L === 'Buy and hold') ? 'buy_and_hold'
+              : (L === 'Margin calls') ? 'margin_calls' : null;
+            if (key) legend[key] = __clean(val ? val.textContent : null);
+          }
+          return { ok: true, curve_available: false, mode: deep ? 'deep' : 'standard', legend: legend, source: 'dom_legend' };
+        }
+
+        // Normalise the report payload into a time-stamped point series.
+        var iso = function(ms) { return new Date(ms).toISOString().slice(0, 10); };
+        var cp = found.cumulativePnl;
+        var points = [];
+        for (var p = 0; p < cp.length && p < CAP; p++) {
+          points.push({ time_ms: cp[p].v.t, value: cp[p].v.v, high: cp[p].h.v, low: cp[p].l.v });
+        }
+        var net = (found.performance && found.performance.all) ? found.performance.all.netProfit : null;
+        var bhReturn = (found.performance && found.performance.all) ? found.performance.all.buyHoldReturn : null;
+        var dr = found.settings && found.settings.dateRange;
+        return {
+          ok: true,
+          curve_available: true,
+          mode: deep ? 'deep' : 'standard',
+          currency: found.currency || null,
+          range: (dr && dr.backtest) ? { from: iso(dr.backtest.from), to: iso(dr.backtest.to) } : null,
+          net_profit: net,
+          buy_and_hold_return: bhReturn,
+          equity: points,
+          equity_total_points: cp.length,
+          equity_truncated: cp.length > CAP,
+          equity_first_ms: cp[0].v.t,
+          equity_last_ms: cp[cp.length - 1].v.t,
+          equity_last_value: cp[cp.length - 1].v.v,
+          source: 'report_hook'
+        };
+      } catch (e) {
+        return { ok: false, error: 'page-side: ' + String(e && e.message || e) };
+      }
+    })()
+  `);
+
+  if (!result || result.ok !== true) {
+    const err = result?.error === 'panel_not_open'
+      ? 'Strategy Tester panel not open — open it before reading the equity curve.'
+      : (result?.error || 'equity curve read did not respond');
+    return { success: false, error: err, source: 'report_hook' };
+  }
+
+  if (result.curve_available === false) {
+    return {
+      success: true,
+      curve_available: false,
+      mode: result.mode,
+      legend: result.legend || {},
+      source: result.source || 'dom_legend',
+      note: 'The equity curve point series was not found in this build, so no point data is returned. Only the DOM legend numbers above are available; they are hover-dependent (the legend shows the value under the cursor) and are NOT a time-stamped curve. Do not treat them as one.',
+    };
+  }
+
+  return {
+    success: true,
+    curve_available: true,
+    mode: result.mode,
+    currency: result.currency,
+    range: result.range,
+    net_profit: result.net_profit,
+    buy_and_hold_return: result.buy_and_hold_return,
+    equity: result.equity || [],
+    equity_total_points: result.equity_total_points,
+    equity_truncated: !!result.equity_truncated,
+    equity_first_ms: result.equity_first_ms,
+    // First/last of the SERIES (may exceed the returned window when
+    // truncated) — callers must not read these as array[0] / array[end].
+    equity_last_ms: result.equity_last_ms,
+    equity_last_value: result.equity_last_value,
+    equity_returned_points: result.equity.length,
+    source: result.source || 'report_hook',
+    note: result.equity_truncated
+      ? `Equity curve TRUNCATED to ${result.equity.length} of ${result.equity_total_points} points — this is a leading window, not the full curve, so its final point is NOT the final equity. equity_last_ms / equity_last_value are the full series' end (the deep-run total) and are returned unclipped; equity_returned_points / equity_total_points give the window. Re-run with a larger max_points for the full series.`
+      : 'Full equity curve point series from the deep backtest report; `equity[*].value` is cumulative P&L at that bar, `high`/`low` are the bar P&L excursion. Last value reconciles with the deep-run Total PnL.',
   };
 }
 

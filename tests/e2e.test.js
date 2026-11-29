@@ -767,6 +767,40 @@ describe('TradingView MCP — Full E2E', () => {
       try { await coreUi.openPanel({ panel: 'strategy-tester', action: 'close' }); } catch {}
     });
 
+    it('strategy_get_deep_equity_curve — time-stamped point series (or honest unavailable)', async () => {
+      try { await coreUi.openPanel({ panel: 'strategy-tester', action: 'open' }); } catch {}
+      await sleep(500);
+      const r = await strategy.getDeepEquityCurve({ max_points: 200 });
+      assert.ok('success' in r, 'equity curve contract has success');
+      if (r.success && r.curve_available) {
+        // A found curve is a time-stamped point series that reconciles with stats.
+        assert.ok(Array.isArray(r.equity) && r.equity.length > 0, 'points returned');
+        for (const p of r.equity) {
+          assert.ok(Number.isFinite(p.time_ms) && Number.isFinite(p.value), 'each point is time-stamped');
+        }
+        assert.ok(r.equity_total_points >= r.equity.length, 'total is at least the returned count');
+        if (r.equity_truncated) {
+          // A capped run must declare the truncation and hand back the full
+          // series' end separately, so a caller cannot mistake the window's
+          // last point for the final equity.
+          assert.equal(typeof r.note, 'string');
+          assert.match(r.note, /truncat/i);
+          assert.equal(r.equity_returned_points, r.equity.length);
+        } else if (r.net_profit !== null && r.equity_last_value !== undefined) {
+          // Unclipped series: last point = the deep-run total P&L.
+          assert.ok(Math.abs(r.equity_last_value - r.net_profit) < 0.01,
+            `last point (${r.equity_last_value}) reconciles with net_profit (${r.net_profit})`);
+        }
+      } else if (r.success && r.curve_available === false) {
+        // Unreachable report hook: legend values + an explicit note, never points.
+        assert.ok(r.legend && typeof r.legend === 'object', 'legend is offered instead');
+        assert.match(String(r.note), /not found|unavailable/i, 'unavailability is stated');
+      } else {
+        assert.ok(typeof r.error === 'string' && r.error.length > 0, 'a failed read explains why');
+      }
+      try { await coreUi.openPanel({ panel: 'strategy-tester', action: 'close' }); } catch {}
+    });
+
     it('data_get_pine_shapes — read plotshape markers (B.12)', async () => {
       // Read-only: walks every study's metaInfo + bar data, returns
       // shape signals with OHLC. Will return zero studies on a chart

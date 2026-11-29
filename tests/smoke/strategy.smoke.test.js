@@ -16,6 +16,7 @@ const noopClient = () => ({ Input: { dispatchMouseEvent: async () => {} }, close
 /** Classify a page-side expression by the marker it must contain. */
 function classify(expr) {
   const s = expr.replace(/\s+/g, ' ');
+  if (s.includes('marker:strategy-report-hook-scan')) return 'equityCurve';  // getDeepEquityCurve
   if (s.includes('legendRow-')) return 'legend';                  // getEquitySummary
   if (s.includes('__findPanel')) return 'scratch';                 // readDeepStats scrape
   if (s.includes('role="tab"')) return 'tabswitch';
@@ -337,8 +338,96 @@ describe('core/strategy.js — deep reads (smoke)', () => {
     assert.equal(r.legend.buy_and_hold, '-12,345.00 USD');
     assert.equal(r.legend.margin_calls, '3');
     assert.equal(r.mode, 'deep');
-    // The equity curve series is explicitly out of scope.
+    // The equity curve series is explicitly out of scope for the legend read.
     assert.match(String(r.note), /curve/i);
+  });
+
+  // ── R5 — strategy_get_deep_equity_curve ───────────────────────────
+
+  it('test_getDeepEquityCurve_smoke_returns_a_time_stamped_point_series', async () => {
+    installCdpMocks({
+      evaluate: async () => ({
+        ok: true, curve_available: true, mode: 'deep', currency: 'USD',
+        range: { from: '2015-01-01', to: '2016-06-30' },
+        net_profit: -6886.19, buy_and_hold_return: 3846.15,
+        equity: [
+          { time_ms: 1420071660000, value: 0, high: 0, low: 0 },
+          { time_ms: 1420072000000, value: 549.45, high: 549.45, low: 0 },
+          { time_ms: 1467213300000, value: -6886.19, high: -6886.19, low: -6886.19 },
+        ],
+        equity_total_points: 3, equity_truncated: false,
+        equity_first_ms: 1420071660000, equity_last_ms: 1467213300000, equity_last_value: -6886.19,
+        source: 'report_hook',
+      }),
+    });
+    const r = await strategy.getDeepEquityCurve({});
+    assert.equal(r.success, true);
+    assert.equal(r.curve_available, true);
+    assert.equal(r.mode, 'deep');
+    assert.ok(Array.isArray(r.equity) && r.equity.length === 3);
+    // Every point is time-stamped and carries the high/low excursion.
+    for (const p of r.equity) {
+      assert.equal(typeof p.time_ms, 'number');
+      assert.equal(typeof p.value, 'number');
+      assert.equal(typeof p.high, 'number');
+      assert.equal(typeof p.low, 'number');
+    }
+    assert.equal(r.equity_total_points, 3);
+    assert.equal(r.equity_truncated, false);
+    assert.equal(r.source, 'report_hook');
+    // The series' last value is the deep-run total, so it reconciles with stats.
+    assert.equal(r.equity_last_value, r.net_profit);
+  });
+
+  it('test_getDeepEquityCurve_smoke_reports_truncation_when_capped', async () => {
+    installCdpMocks({
+      evaluate: async () => ({
+        ok: true, curve_available: true, mode: 'deep', currency: 'USD',
+        net_profit: -6886.19,
+        equity: [{ time_ms: 1, value: 0, high: 0, low: 0 }, { time_ms: 2, value: 10, high: 10, low: 0 }],
+        equity_total_points: 284, equity_truncated: true,
+        equity_first_ms: 1, equity_last_ms: 2, equity_last_value: 10,
+        source: 'report_hook',
+      }),
+    });
+    const r = await strategy.getDeepEquityCurve({ max_points: 2 });
+    assert.equal(r.success, true);
+    assert.equal(r.equity_truncated, true);
+    assert.equal(r.equity_total_points, 284);
+    assert.equal(r.equity.length, 2);
+    assert.equal(r.equity_returned_points, 2);
+    // A truncated run still hands back the full series' end unclipped...
+    assert.equal(r.equity_last_ms, 2);
+    // ...and says the window is NOT the final equity.
+    assert.match(String(r.note), /truncat/i);
+    assert.match(String(r.note), /NOT the final equity/i);
+  });
+
+  it('test_getDeepEquityCurve_smoke_never_fabricates_when_hook_unreachable', async () => {
+    // No report hook in this build → the point series is unavailable. The tool
+    // must return the DOM legend and say so, NOT an empty/invented curve.
+    installCdpMocks({
+      evaluate: async () => ({
+        ok: true, curve_available: false, mode: 'deep',
+        legend: { cumulative_pnl: '-5,937.07', buy_and_hold: '+12,087.90', margin_calls: null },
+        source: 'dom_legend',
+      }),
+    });
+    const r = await strategy.getDeepEquityCurve({});
+    assert.equal(r.success, true);
+    assert.equal(r.curve_available, false);
+    assert.equal(r.source, 'dom_legend');
+    assert.ok(!('equity' in r) || r.equity === undefined || r.equity === null, 'no point series is invented');
+    assert.equal(r.legend.cumulative_pnl, '-5,937.07');
+    // An explicit note that the curve is unavailable, not silently empty.
+    assert.match(String(r.note), /not found|unavailable/i);
+  });
+
+  it('test_getDeepEquityCurve_smoke_errors_when_panel_not_open', async () => {
+    installCdpMocks({ evaluate: async () => ({ ok: false, error: 'panel_not_open' }) });
+    const r = await strategy.getDeepEquityCurve({});
+    assert.equal(r.success, false);
+    assert.match(r.error, /Strategy Tester panel not open/);
   });
 
   // ── R3 — strategy_get_deep_trades ────────────────────────────────
