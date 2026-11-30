@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `strategy_set_deep_bt_preset` (CLI `tv strategy set-deep-bt-preset <preset>`):
+  sets the Deep Backtesting range from one of the five Testing-period menu
+  presets (`last_7_days`, `last_30_days`, `last_90_days`, `last_365_days`,
+  `entire_history`) with one call, instead of driving the calendar picker that
+  `strategy_set_deep_bt_range` walks. The preset maps to a menu position, not
+  a label string, so it is i18n-safe. Premium-only — without a Premium
+  subscription the Strategy Tester stays in standard mode and the call has no
+  effect. The result confirms the change by reading the panel header back and
+  carrying before/after stats evidence; a deep run recomputes, so a caller
+  can poll `strategy_read_deep_stats` afterwards.
+
 - `ui_dismiss_popups` (CLI `tv ui dismiss`): first-class, resilient dismissal of
   TradingView's known marketing overlays that cover the chart — the subscription
   upsell modal ("Take your subscription to the next level"), the get-realtime-data

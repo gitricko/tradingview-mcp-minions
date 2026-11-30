@@ -58,5 +58,18 @@ register('strategy', {
         return core.setDeepBacktestRange({ from, to });
       },
     }],
+    ['set-deep-bt-preset', {
+      description: 'Set Deep Backtesting range from a named preset (last_7_days, last_30_days, last_90_days, last_365_days, entire_history) — no calendar walk',
+      options: {
+        preset: { type: 'string', description: 'Preset name: last_7_days | last_30_days | last_90_days | last_365_days | entire_history' },
+      },
+      handler: (opts, positionals) => {
+        const preset = opts.preset || positionals[0];
+        if (!preset) {
+          throw new Error('Usage: tv strategy set-deep-bt-preset <preset> (last_7_days, last_30_days, last_90_days, last_365_days, entire_history)');
+        }
+        return core.setDeepBacktestPreset({ preset });
+      },
+    }],
   ]),
 });

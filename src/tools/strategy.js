@@ -18,6 +18,18 @@ export function registerStrategyTools(server) {
   );
 
   server.tool(
+    'strategy_set_deep_bt_preset',
+    'Set the Deep Backtesting range from a named preset (last_7_days, last_30_days, last_90_days, last_365_days, entire_history) — the cheap alternative to strategy_set_deep_bt_range. Instead of driving the calendar picker (which can need ~155 arrow clicks to cross years plus a day-cell click before the submit button enables), it opens the Testing-period menu and clicks the one preset item, matching it by menu structure rather than by English text so a non-English client still works. Selecting a deep range recomputes the backtest (a 16-year run took ~20 s live), so the result confirms the change by reading the panel header back and can be followed by polling strategy_read_deep_stats. Premium-only: without a Premium subscription the Strategy Tester is in standard backtest mode and this call has no effect. Requires the Strategy Tester panel to be open and a strategy to be loaded on the chart.',
+    {
+      preset: z.enum(['last_7_days', 'last_30_days', 'last_90_days', 'last_365_days', 'entire_history']).describe('Named preset range to select in the Testing-period menu'),
+    },
+    async ({ preset }) => {
+      try { return jsonResult(await core.setDeepBacktestPreset({ preset })); }
+      catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    }
+  );
+
+  server.tool(
     'strategy_read_deep_stats',
     'Read the Strategy Tester panel\'s key stats, performance-analysis cards and trade count straight off the DOM panel — the only surface that carries Premium Deep Backtest results. While a DEEP range is selected, the internal _reportData still holds the STANDARD backtest, so data_get_strategy_results / data_get_trades / data_get_equity will show different numbers; this tool reports the mode it observed ("deep" or "standard") plus the date range so the two can never be mixed. Guards the brief "undefined" window while a deep run recomputes: if the key-stat cards are mid-refresh it reports recomputing:true instead of returning garbage. Requires the Strategy Tester panel to be open.',
     {
