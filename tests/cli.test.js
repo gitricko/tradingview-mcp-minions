@@ -302,7 +302,7 @@ describe('CLI — strategy subcommands', () => {
   it('strategy --help lists every deep-surface subcommand', () => {
     const { stdout, exitCode } = run(['strategy', '--help']);
     assert.equal(exitCode, 0);
-    for (const sub of ['deep-stats', 'deep-trades', 'equity-summary', 'deep-equity-curve', 'broker-settings', 'set-deep-bt-range']) {
+    for (const sub of ['deep-stats', 'deep-trades', 'equity-summary', 'deep-equity-curve', 'broker-settings', 'set-deep-bt-range', 'set-deep-bt-preset']) {
       assert.ok(stdout.includes(sub), `expected ${sub} in the strategy help`);
     }
   });
@@ -337,6 +337,41 @@ describe('CLI — strategy subcommands', () => {
     const { stderr, exitCode } = run(['strategy', 'set-deep-bt-range', '2024-01-01'], DEAD);
     assert.equal(exitCode, 1);
     assert.match(stderr, /Usage: tv strategy set-deep-bt-range/);
+  });
+
+  it('strategy set-deep-bt-preset requires a preset arg offline', () => {
+    // Argument validation fails fast with the usage message and no CDP attempt.
+    const { stderr, exitCode } = run(['strategy', 'set-deep-bt-preset'], DEAD);
+    assert.equal(exitCode, 1);
+    assert.match(stderr, /Usage: tv strategy set-deep-bt-preset/);
+  });
+
+  it('strategy set-deep-bt-preset rejects an unknown preset offline', () => {
+    // An unknown preset is rejected by the core BEFORE any CDP call, so it
+    // fails fast even against a live endpoint: a mis-typed preset can never
+    // be silently mapped onto a neighbouring menu row.
+    const { stderr, exitCode } = run(['strategy', 'set-deep-bt-preset', 'last_42_days'], DEAD);
+    assert.equal(exitCode, 1);
+    const body = JSON.parse(stderr);
+    assert.equal(body.success, false);
+    assert.match(body.error, /preset must be one of/);
+    assert.match(body.error, /last_7_days/);
+  });
+
+  it('strategy set-deep-bt-preset --help documents the preset flag', () => {
+    const { stdout, exitCode } = run(['strategy', 'set-deep-bt-preset', '--help']);
+    assert.equal(exitCode, 0);
+    assert.match(stdout, /--preset/);
+    assert.match(stdout, /last_365_days/);
+  });
+
+  it('strategy set-deep-bt-preset reaches the CDP probe with a valid preset', () => {
+    // A valid preset argument passes validation and reaches the connection
+    // probe — against a dead endpoint that is the standard exit-2 envelope,
+    // proving the routing, not a subcommand error.
+    const { stderr, exitCode } = run(['strategy', 'set-deep-bt-preset', 'last_90_days'], { ...DEAD, timeout: 30000 });
+    assert.equal(exitCode, 2, 'an unreachable CDP endpoint must exit 2');
+    assert.match(stderr, /CDP connection failed/);
   });
 
   it('strategy broker-settings requires at least one field', () => {

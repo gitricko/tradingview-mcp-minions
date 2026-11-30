@@ -4,7 +4,8 @@
  * Two families live here:
  *
  *  1. WRITE — setDeepBacktestRange() drives the Premium Deep Backtesting
- *     calendar picker in the Strategy Tester header.
+ *     calendar picker in the Strategy Tester header; setDeepBacktestPreset()
+ *     takes the cheaper preset path in the same Testing-period menu.
  *  2. DEEP READ / panel WRITE — readDeepStats(), getDeepTrades(),
  *     getEquitySummary(), setBrokerSettings().
  *
@@ -54,6 +55,33 @@ function _resolve(deps) {
 }
 
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Deep-BT presets, in the fixed on-screen order the Testing-period menu
+ * exposes them (verified live against TradingView 3.5.1 — the menu strings
+ * are NOT i18n-guarded, so the preset maps to a POSITION, never a label):
+ *
+ *   0 Default / 1 Last 7 days / 2 Last 30 days / 3 Last 90 days /
+ *   4 Last 365 days / 5 Entire history / 6 Custom date range
+ *
+ * `index` is the item's position among the menu rows that carry a
+ * `[class*="title-"]` label; `verify` names what the panel header shows
+ * AFTER the click, so success is confirmed by reading the range back rather
+ * than by trusting the click.
+ */
+const DEEP_BT_PRESETS = {
+  // The days presets render their literal name in the header range label, so
+  // matching it is the strongest confirmation.
+  last_7_days: { index: 1, verify: 'Last 7 days' },
+  last_30_days: { index: 2, verify: 'Last 30 days' },
+  last_90_days: { index: 3, verify: 'Last 90 days' },
+  last_365_days: { index: 4, verify: 'Last 365 days' },
+  // "Entire history" renders as CONCRETE dates in the header (verified live:
+  // "Feb 11, 2010 — Nov 27, 2026"), never the literal string — so a confirmed
+  // change to a concrete year-range, different from the pre-click range,
+  // counts as the read-back proof.
+  entire_history: { index: 5, verify: 'Entire history', allowConcrete: true },
+};
 
 // ── Page-side helpers ──────────────────────────────────────────────────────
 // Inlined into every CDP expression so each evaluate() is self-contained.
@@ -579,6 +607,275 @@ export async function setDeepBacktestRange({ from, to, _deps } = {}) {
         : 'Stats did not change between reads (the range may already have been set, or the re-run had not landed).',
     },
     note: afterEvidence?.success ? undefined : 'Range submitted but the panel was still recomputing at the poll deadline; re-run strategy_read_deep_stats to confirm.',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// R2-p — strategy_set_deep_bt_preset (the cheap path, verified live)
+// ---------------------------------------------------------------------------
+
+/**
+ * Set the Deep Backtesting range from one of the Testing-period menu's named
+ * presets. This is the CHEAP alternative to setDeepBacktestRange(): the
+ * whole interaction is (open the panel → click the range button → click the
+ * preset menu item), with no calendar, no month-walking (the date path can
+ * need ~155 arrow clicks to cross years) and no day-cell click to enable a
+ * submit button.
+ *
+ * WHY THE ITEM IS MATCHED BY STRUCTURE: the preset menu rows are the only
+ * things carrying a `[class*="title-FtwwRr7u"]`-style title leaf, and the
+ * menu strings ("Testing period", "Last 90 days", …) are NOT i18n-guarded.
+ * Matching on English text would silently miss a non-English client, so the
+ * preset argument maps to the menu POSITION and the visible text is reported
+ * back as evidence only.
+ *
+ * WHY THE CLICK IS A REAL CDP MOUSE EVENT: a bare `.click()` on the range
+ * button can collapse the Strategy Tester panel (the button doubles as the
+ * panel-collapse control in some states), and in other states the control
+ * disappears entirely — so the panel is (re)opened through
+ * `button[aria-label="Open strategy report"]` first and every interaction
+ * goes through Input.dispatchMouseEvent coordinates.
+ *
+ * WHY SUCCESS IS CONFIRMED BY READING THE RANGE BACK: the panel recomputes
+ * after a preset click (a deep re-run over 16 years took ~20 s live), so the
+ * click alone proves nothing. The result therefore carries the before/after
+ * header range and the observed stats, and only claims success when the
+ * header actually shows the preset's range.
+ *
+ * @param {object} opts
+ * @param {string} opts.preset one of the five values in DEEP_BT_PRESETS
+ *   (`last_7_days`, `last_30_days`, `last_90_days`, `last_365_days`,
+ *   `entire_history`)
+ * @param {object} [opts._deps] test injection for evaluate/getClient
+ * @param {number} [opts.poll_ms] confirmation poll interval in ms (default 2000)
+ * @param {number} [opts.confirm_timeout_ms] confirmation poll deadline in ms (default 90000)
+ */
+export async function setDeepBacktestPreset({ preset, poll_ms, confirm_timeout_ms, _deps } = {}) {
+  const { evaluate, getClient } = _resolve(_deps);
+  const spec = DEEP_BT_PRESETS[String(preset || '')];
+  const pollInterval = Math.max(50, Number(poll_ms) || 2000);
+  const confirmTimeout = Number(confirm_timeout_ms) || 90000;
+  if (!spec) {
+    throw new Error(
+      `preset must be one of ${Object.keys(DEEP_BT_PRESETS).join(', ')} (got ${JSON.stringify(preset)}). ` +
+      'For an arbitrary date range use strategy_set_deep_bt_range.'
+    );
+  }
+
+  const clickAt = async (box) => {
+    const client = await getClient();
+    const x = Math.round((box.x || 0) * (box.dpr || 1));
+    const y = Math.round((box.y || 0) * (box.dpr || 1));
+    await client.Input.dispatchMouseEvent({ type: 'mouseMoved', x, y });
+    await client.Input.dispatchMouseEvent({ type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+    await client.Input.dispatchMouseEvent({ type: 'mouseReleased', x, y, button: 'left' });
+  };
+
+  // Step 0 — the range the panel shows BEFORE anything is touched. This is
+  // the baseline for "did it actually change": the recompute proof compares
+  // against it, so it is read first and never assumed.
+  const before = await readDeepStats({ wait: false, _deps });
+
+  // Step 1 — ensure the panel is open. When the shell is absent the tester is
+  // closed and its controls are not in the DOM at all, so the opener is
+  // clicked first (real mouse event, not .click()).
+  const ensurePanel = await evaluate(`
+    (function() {
+      var shell = document.querySelector('[class*="reportShell-" i]');
+      if (shell && shell.offsetParent !== null) return { open: true };
+      var opener = document.querySelector('button[aria-label="Open strategy report"], [aria-label="Open strategy report"]');
+      if (!opener) return { open: false, error: 'panel closed and no "Open strategy report" button found' };
+      var r = opener.getBoundingClientRect();
+      return { open: false, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), dpr: window.devicePixelRatio || 1 };
+    })()
+  `);
+  if (!ensurePanel.open) {
+    if (ensurePanel.error) return { success: false, error: ensurePanel.error, preset, source: 'dom' };
+    await clickAt(ensurePanel);
+    await new Promise(r => setTimeout(r, 600));
+  }
+
+  // Step 2 — open the Testing-period menu by clicking the header range
+  // button. A real mouse event: the button doubles as the panel-collapse
+  // control, so a stray .click() can close the panel we just opened.
+  const rangeBtn = await evaluate(`
+    (function() {
+      var shell = document.querySelector('[class*="reportShell-" i]');
+      if (!shell) return { ok: false, error: 'strategy-tester container not found — is the panel open?' };
+      var btns = [].slice.call(shell.querySelectorAll('button, [role="button"]'));
+      var rangeShape = /\\b(19|20)\\d{2}\\b[\\s\\S]{1,60}[—\\-–][\\s\\S]{1,60}\\b(19|20)\\d{2}\\b/;
+      var presetShape = /(^|\\s)(last\\s+\\d+\\s+days|entire\\s+history)($|\\s)/i;
+      for (var i = 0; i < btns.length; i++) {
+        if (btns[i].offsetParent === null) continue;
+        var aria = btns[i].getAttribute('aria-label') || '';
+        var txt = (btns[i].textContent || '').trim();
+        if (rangeShape.test(aria) || rangeShape.test(txt) || presetShape.test(' ' + txt + ' ') || /days|history/i.test(aria)) {
+          var r = btns[i].getBoundingClientRect();
+          return { ok: true, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), dpr: window.devicePixelRatio || 1, text: txt };
+        }
+      }
+      return { ok: false, error: 'date range button not found in strategy tester' };
+    })()
+  `);
+  if (!rangeBtn.ok) return { success: false, error: rangeBtn.error, preset, stage: 'range-button', source: 'dom' };
+  await clickAt(rangeBtn);
+  await new Promise(r => setTimeout(r, 700));
+
+  // Step 3 — snapshot the menu's items. The Testing-period menu rows are the
+  // only elements in the document carrying a `[class*="title-FtwwRr7u"]`
+  // title leaf, which is a hash-named CSS-module class and therefore stable
+  // against i18n: the menu's visible strings are not translated, but the
+  // structure is, so the preset maps to index rather than to text. The text
+  // is reported back so the caller sees what was clicked.
+  const menu = await evaluate(`
+    (function() {
+      var items = [];
+      var titles = [].slice.call(document.querySelectorAll('[class*="title-" i]'));
+      for (var i = 0; i < titles.length; i++) {
+        var t = titles[i];
+        if (t.offsetParent === null) continue;
+        // A menu ROW is a [class*="middle-"] wrapper (or any clickable
+        // ancestor) containing this title leaf — that is the row to click.
+        var row = t.closest('[class*="middle-" i]') || t.closest('[role="button"], [role="menuitem"]') || t.parentElement;
+        if (!row) continue;
+        if (items.indexOf(row) !== -1) continue;
+        var label = (t.innerText || t.textContent || '').replace(/[\\u00a0\\u202f]/g, ' ').trim();
+        if (!label) continue;
+        var r = row.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+        items.push(row);
+      }
+      var out = [];
+      for (var o = 0; o < items.length; o++) {
+        var rb = items[o].getBoundingClientRect();
+        out.push({ label: (items[o].querySelector('[class*="title-" i]') || items[o]).innerText.replace(/[\\u00a0\\u202f]/g, ' ').trim(), x: Math.round(rb.x + rb.width / 2), y: Math.round(rb.y + rb.height / 2), dpr: window.devicePixelRatio || 1 });
+      }
+      return { items: out, count: out.length };
+    })()
+  `);
+  if (!menu || !menu.items || menu.items.length === 0) {
+    return {
+      success: false,
+      error: 'Testing-period menu did not open — no preset menu items found after clicking the range button',
+      preset,
+      stage: 'menu-items',
+      source: 'dom',
+    };
+  }
+  if (spec.index >= menu.items.length) {
+    return {
+      success: false,
+      error: `Testing-period menu exposed ${menu.items.length} item(s), so preset "${preset}" (position ${spec.index}) is not present in this build`,
+      preset,
+      stage: 'menu-index',
+      menu_items: menu.items.map(i => i.label),
+      source: 'dom',
+    };
+  }
+
+  const target = menu.items[spec.index];
+
+  // Step 4 — click the preset row with a real mouse event.
+  await clickAt(target);
+  // A deep re-run is asynchronous: TradingView updates the header range first
+  // and re-renders the stat cards a moment later (a 16-year run took ~20 s
+  // live), so the confirmation below polls rather than assuming.
+  const norm = (v) => String(v || '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim();
+  // The read-back proof that the click took: the header range label now shows
+  // the preset. The days presets display their literal name ("Last 90 days");
+  // "Entire history" instead displays concrete dates, so for it a confirmed
+  // CHANGE to a concrete year-range is the proof. In both cases the stats
+  // must STOP moving first (two identical reads) — a settled stat card that
+  // still shows the pre-click range is not a confirmation.
+  const rangeConfirmed = (rangeValue) => {
+    const rangeText = norm(rangeValue);
+    if (rangeText.toLowerCase().includes(spec.verify.toLowerCase())) return true;
+    if (spec.allowConcrete) {
+      const concrete = /\b(19|20)\d{2}\b[\s\S]{0,60}[—\u2013-][\s\S]{0,60}\b(19|20)\d{2}\b/.test(rangeText);
+      const changed = before.success ? rangeText !== norm(before.range) : true;
+      return concrete && changed;
+    }
+    return false;
+  };
+
+  const deadline = Date.now() + confirmTimeout;
+  let after = null;
+  let settledReads = 0;
+  let prevKey = null;
+  for (;;) {
+    await new Promise(r => setTimeout(r, pollInterval));
+    const snap = await readDeepStats({ wait: false, _deps });
+    if (snap.success && !snap.recomputing) {
+      after = snap;
+      const key = JSON.stringify(snap.key_stats);
+      if (key === prevKey) settledReads += 1; else settledReads = 0;
+      prevKey = key;
+      const confirmed = rangeConfirmed(snap.range);
+      // A confirmed range that still shows NEW stats settles on two
+      // identical reads; a range that reproduces what was already active
+      // (a no-op re-select) is confirmed on the first settled read.
+      const differs = key !== JSON.stringify(before.key_stats || {});
+      if (confirmed && (!differs || settledReads >= 1)) break;
+    }
+    if (Date.now() > deadline) break;
+  }
+
+  const rangeMatches = after?.success === true && rangeConfirmed(after.range);
+  const statsMoved = before.success && after?.success === true &&
+    JSON.stringify(before.key_stats) !== JSON.stringify(after.key_stats);
+
+  // Success is claimed only from what the panel reports back. A click whose
+  // header never shows the preset is a failure, not a success — the panel may
+  // have stayed on the old range, or the re-run may still be running at the
+  // poll deadline.
+  if (!after || after.success !== true) {
+    return {
+      success: false,
+      error: 'preset was clicked but the Strategy Tester panel did not report a stable state at the poll deadline',
+      preset,
+      stage: 'confirm',
+      menu_item: { index: spec.index, label: target.label },
+      before_range: before.success ? before.range : null,
+      source: 'dom',
+      note: 'The deep run may still be recomputing; poll strategy_read_deep_stats to confirm.',
+    };
+  }
+  if (!rangeMatches) {
+    return {
+      success: false,
+      error: `preset "${preset}" was clicked but the panel header still shows ${JSON.stringify(after.range)} instead of a ${spec.verify} range`,
+      preset,
+      stage: 'confirm-range',
+      menu_item: { index: spec.index, label: target.label },
+      before_range: before.success ? before.range : null,
+      display_range: after.range,
+      source: 'dom',
+    };
+  }
+
+  return {
+    success: true,
+    preset,
+    menu_item: { index: spec.index, label: target.label },
+    display_range: after.range,
+    mode: after.mode,
+    evidence: {
+      before: before.success
+        ? { range: before.range, total_pnl: before.key_stats?.['Total PnL'] ?? null, trade_count: before.trade_count ?? null, mode: before.mode }
+        : null,
+      after: {
+        range: after.range,
+        total_pnl: after.key_stats?.['Total PnL'] ?? null,
+        trade_count: after.trade_count ?? null,
+        mode: after.mode,
+      },
+      stats_moved: statsMoved,
+      note: statsMoved
+        ? 'Stats demonstrably moved between the two reads — the preset range took effect.'
+        : 'Stats did not change between reads (the requested range may already have been active).',
+    },
+    source: 'dom',
   };
 }
 

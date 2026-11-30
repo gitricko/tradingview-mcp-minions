@@ -297,6 +297,16 @@ The `strategy_*` tools scrape the **panel DOM** and tag which mode they observed
 (`mode: "deep"` / `"standard"`). Use `strategy_*` for any deep-backtest question and
 `data_get_*` for quick standard-run reads.
 
+**Premium scope.** Without a Premium subscription TradingView keeps the Strategy
+Tester in standard backtest mode, so the two range writers — `strategy_set_deep_bt_range`
+and `strategy_set_deep_bt_preset` — are **Premium-only** and have no effect on a
+non-Premium account. The read-side tools (`strategy_read_deep_stats`,
+`strategy_get_deep_trades`, `strategy_get_deep_equity_curve`,
+`strategy_get_equity_summary`) still work in standard mode, but they return
+standard-backtest results and report the observed mode so the two are never mixed.
+`strategy_set_broker_settings` and the `data_get_strategy_results` /
+`data_get_trades` / `data_get_equity` family are unaffected by subscription tier.
+
 | Tool | What it reads |
 |------|---------------|
 | `data_get_strategy_results` | Strategy performance metrics (net profit, win rate, drawdown, etc.) — **standard backtest only**; for a deep range use `strategy_read_deep_stats` |
@@ -304,6 +314,7 @@ The `strategy_*` tools scrape the **panel DOM** and tag which mode they observed
 | `data_get_trades` | Individual trade list with entry/exit, P&L per trade — **standard only** (capped); deep panel trades → `strategy_get_deep_trades` |
 | `data_get_equity` | Equity curve data points — **standard only**; deep panel figure → `strategy_get_deep_equity_curve` |
 | `strategy_set_deep_bt_range` | Set the Deep Backtesting date range via the Strategy Tester calendar picker |
+| `strategy_set_deep_bt_preset` | Set the Deep Backtesting range from a named preset (`last_7_days`, `last_30_days`, `last_90_days`, `last_365_days`, `entire_history`) — the preset alternative to `strategy_set_deep_bt_range`; one menu click, no calendar walk, confirms the new range by reading the panel header back |
 | `strategy_read_deep_stats` | Deep/standard performance stats (profit, drawdown, profit factor, win%, trade count) read from the panel DOM, with the observed mode and date range |
 | `strategy_get_deep_trades` | Individual trade list from the panel's List of trades tab (deep or standard, virtualised scroll/collect) |
 | `strategy_get_equity_summary` | Equity-chart legend numbers (cumulative P&L, buy & hold, margin calls) — a plain-text spot read at the cursor, not a time-stamped series |
