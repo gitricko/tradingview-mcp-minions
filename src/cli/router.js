@@ -27,14 +27,16 @@ async function exit(code) {
   process.exitCode = code;
   try { await disconnect(); } catch { /* already closed */ }
   // Force-exit backstop, armed ONLY when non-stdio handles remain after
-  // disconnect(). It is ref'd on purpose (NOT unref'd): an unref'd timer
-  // can't hold the event loop open, so the old backstop never fired when it
-  // was needed — and since it was the only ref'd handle left, a leaked
-  // handle kept the loop alive forever (the CLI never-exits bug). A ref'd
-  // timer keeps the loop alive until it fires, then force-exits with the
-  // real code. When teardown is clean (only stdio pipes left) no timer is
-  // armed and the loop drains immediately — arming one unconditionally
-  // would delay every error exit by the full 3s for no benefit.
+  // disconnect(). ref() is deliberate: an unref'd timer cannot by itself
+  // keep the event loop open, so when it IS the only remaining handle the
+  // process exits before it ever matters. The old code's unref'd timer was
+  // kept alive by the leaked CDP WebSocket instead — it DID fire at 3s, and
+  // process.exit(code) from a loop with open handles raced libuv's teardown
+  // on Windows (the crash described above), so unbounded it is not a
+  // backstop at all except in the success path where nothing is leaked.
+  // Arming a ref'd timer only when handles remain means a clean teardown
+  // (only stdio pipes left) skips it entirely and drains immediately, while
+  // a genuinely stuck handle is force-exited with the real code after 3s.
   const remaining = process.getActiveResourcesInfo().filter((r) => r !== 'PipeWrap');
   if (remaining.length > 0) {
     setTimeout(() => process.exit(code), 3000);
