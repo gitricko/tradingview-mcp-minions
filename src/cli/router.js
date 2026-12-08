@@ -12,11 +12,16 @@ import { disconnect } from '../connection.js';
  *   Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c
  * crashing with a nonzero code even after the command already reported its
  * result. Set the exit code, close CDP, and let the loop drain naturally.
- * The force-exit backstop is REF'd so it actually runs: an unref'd timer
- * cannot hold the event loop open, so the old 3s backstop silently did
- * nothing — if any handle genuinely hung, the CLI hung forever (the
- * `tv <command>` never-exits bug), while the only handle that could keep
- * the loop alive was itself the leak.
+ * The old code armed an unref'd 3s force-exit backstop. unref() does NOT
+ * prevent the timer from firing — it only stops the timer itself from
+ * keeping the event loop alive. The actual bug chain was: the leaked CDP
+ * WebSocket kept the loop alive, which also kept the unref'd timer alive, so
+ * the timer DID fire after 3s and process.exit(code) ran — but only after
+ * 3s, and process.exit from a loop with open handles raced libuv's handle
+ * teardown on Windows, producing the crash above. The fix: close the real
+ * handles (disconnect()) so the loop drains naturally; arm a REF'D backstop
+ * only when non-stdio handles remain, so it genuinely fires if something is
+ * still stuck.
  */
 async function exit(code) {
   process.exitCode = code;
@@ -286,7 +291,11 @@ async function execute(handler, values, positionals) {
     // Still no process.exit(): the graceful drain avoids the Windows libuv
     // double-close assertion when undici's fetch keepalive socket is still
     // open at exit time (see exit() above).
-    try { await disconnect(); } catch { /* best effort */ }
+    // Bound the cleanup so a slow/silent endpoint can never hold the
+    // process open again after the result is printed — the bug we are
+    // fixing. 500ms covers the disable() calls + socket close on a healthy
+    // link; a stalled endpoint is abandoned and the loop drains.
+    try { await Promise.race([disconnect(), new Promise(r => setTimeout(r, 500))]); } catch { /* best effort */ }
     process.exitCode = 0;
   } catch (err) {
     await handleError(err);

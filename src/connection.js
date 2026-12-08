@@ -480,16 +480,22 @@ export async function disconnect() {
   // implicit forwarding will stop sending late console events that would
   // hit a half-closed socket and trigger EPIPE on TV's renderer at exit.
   // disable on a not-enabled domain is a no-op.
-  try {
-    await Promise.allSettled([
-      client.Runtime?.disable?.(),
-      client.Page?.disable?.(),
-      client.DOM?.disable?.(),
-      client.Console?.disable?.(),
-      client.Log?.disable?.(),
-      client.Inspector?.disable?.(),
-    ]);
-  } catch { /* best effort */ }
+  // Bound the disable calls so a silent endpoint can't hang cleanup — the
+  // CLI execute() also bounds the whole disconnect with 500ms, but this
+  // inner bound ensures the disable phase alone can't exceed 300ms.
+  const disableTimeout = 300;
+  const disablePromises = [
+    client.Runtime?.disable?.(),
+    client.Page?.disable?.(),
+    client.DOM?.disable?.(),
+    client.Console?.disable?.(),
+    client.Log?.disable?.(),
+    client.Inspector?.disable?.(),
+  ].filter(Boolean);
+  await Promise.race([
+    Promise.allSettled(disablePromises),
+    new Promise(r => setTimeout(r, disableTimeout)),
+  ]);
   try { await client.close(); } catch { /* ignore */ }
   // chrome-remote-interface's close() resolves when the close frame was
   // sent, not when the peer ack'd it. Give the socket time to flush so TV
