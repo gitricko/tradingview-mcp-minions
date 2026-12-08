@@ -11,15 +11,29 @@ import { disconnect } from '../connection.js';
  * CDP WebSocket both trip
  *   Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c
  * crashing with a nonzero code even after the command already reported its
- * result. Set the exit code, close CDP, and let the loop drain naturally; an
- * unref'd timer force-exits only if some handle genuinely hangs. Mirrors the
- * success path (execute), which already drains instead of calling exit().
+ * result. Set the exit code, close CDP, and let the loop drain naturally.
+ * The force-exit backstop is REF'd so it actually runs: an unref'd timer
+ * cannot hold the event loop open, so the old 3s backstop silently did
+ * nothing — if any handle genuinely hung, the CLI hung forever (the
+ * `tv <command>` never-exits bug), while the only handle that could keep
+ * the loop alive was itself the leak.
  */
 async function exit(code) {
   process.exitCode = code;
   try { await disconnect(); } catch { /* already closed */ }
-  const t = setTimeout(() => process.exit(code), 3000);
-  t.unref();
+  // Force-exit backstop, armed ONLY when non-stdio handles remain after
+  // disconnect(). It is ref'd on purpose (NOT unref'd): an unref'd timer
+  // can't hold the event loop open, so the old backstop never fired when it
+  // was needed — and since it was the only ref'd handle left, a leaked
+  // handle kept the loop alive forever (the CLI never-exits bug). A ref'd
+  // timer keeps the loop alive until it fires, then force-exits with the
+  // real code. When teardown is clean (only stdio pipes left) no timer is
+  // armed and the loop drains immediately — arming one unconditionally
+  // would delay every error exit by the full 3s for no benefit.
+  const remaining = process.getActiveResourcesInfo().filter((r) => r !== 'PipeWrap');
+  if (remaining.length > 0) {
+    setTimeout(() => process.exit(code), 3000);
+  }
 }
 
 /** @type {Map<string, { description: string, options?: object, handler: Function, subcommands?: Map<string, object> }>} */
@@ -264,9 +278,15 @@ async function execute(handler, values, positionals) {
   try {
     const result = await handler(values, positionals);
     console.log(JSON.stringify(result, null, 2));
-    // Let the event loop drain instead of process.exit() — avoids a Windows
-    // libuv double-close assertion when undici's fetch keepalive socket is
-    // still open at exit time.
+    // Close CDP before letting the event loop drain. Without this the CDP
+    // WebSocket stays open after the result prints and the process never
+    // exits — every one-shot `tv <command>` had to be killed by an external
+    // timeout. disconnect() is a no-op when no client is connected (e.g.
+    // `pine check`, `pine analyze`, help paths), so it costs nothing there.
+    // Still no process.exit(): the graceful drain avoids the Windows libuv
+    // double-close assertion when undici's fetch keepalive socket is still
+    // open at exit time (see exit() above).
+    try { await disconnect(); } catch { /* best effort */ }
     process.exitCode = 0;
   } catch (err) {
     await handleError(err);
