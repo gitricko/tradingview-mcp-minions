@@ -359,25 +359,26 @@ describe('CLI one-shot exit (regression)', () => {
     // before the loop drains. The timer is now cleared as soon as the race
     // settles, so these commands must exit well under that floor.
     //
-    // The CLI child self-instruments via NODE_OPTIONS: it stamps the wall
-    // clock right after module load (t_load) and at process exit (t_exit).
-    // Only t_exit - t_load is measured, so Node startup AND CLI import
-    // time are excluded — a busy runner that takes >500ms just to load
-    // the CLI cannot fail this test (Greptile P2, tests/cli_exit.test.js).
+    // The CLI child self-instruments via --import passed as its OWN argv
+    // (not NODE_OPTIONS): NODE_OPTIONS re-tokenizes its value, so a
+    // checkout path containing spaces would split the preload path into
+    // separate arguments and the child would fail before running (Greptile
+    // P2). As plain argv entries the path is one token whatever it
+    // contains. The preload stamps the wall clock right after module load
+    // (after Node startup, before the CLI's own imports) and at process
+    // exit; the test asserts on that load->exit window only, so Node
+    // startup and CLI import time are excluded — a busy runner that takes
+    // >500ms just to load the CLI cannot fail this test (Greptile P2).
     // A discriminating check, not a flaky one: the unfixed code measured
-    // ~540ms on the exit window; the fixed code measures ~60ms.
+    // ~540-560ms on the exit window; the fixed code measures ~25-65ms.
     const source = '//@version=6\nindicator("t")\nplot(close)';
     const preloadFile = join(__dirname, 'helpers', 'exit_latency_preload.mjs');
     const cleanEnv = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (!/^TV_/.test(k)) cleanEnv[k] = v;
     }
-    const child = spawn(process.execPath, [CLI, 'pine', 'analyze'], {
-      env: {
-        ...cleanEnv,
-        ...stubEnv(),
-        NODE_OPTIONS: `--import ${preloadFile}`,
-      },
+    const child = spawn(process.execPath, ['--import', preloadFile, CLI, 'pine', 'analyze'], {
+      env: { ...cleanEnv, ...stubEnv() },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';

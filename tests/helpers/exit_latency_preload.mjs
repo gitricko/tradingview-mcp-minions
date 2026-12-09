@@ -12,8 +12,11 @@
  * disconnect-bound timer in src/cli/router.js execute() can hold the loop
  * open for, which is the behavior under test.
  *
- * Loaded via NODE_OPTIONS="--import <this file>"; safe for any Node process
- * (it writes one stderr line at exit and never alters exit codes).
+ * Passed to the child as plain argv (`node --import <this file> <cli> ...`)
+ * rather than through NODE_OPTIONS: NODE_OPTIONS re-tokenizes its value, so
+ * a checkout path containing spaces would split this file's own path into
+ * separate arguments (Greptile P2). Safe for any Node process — it writes
+ * one stderr line at exit and never alters exit codes.
  */
 
 import { writeSync } from 'node:fs';
