@@ -297,7 +297,20 @@ async function execute(handler, values, positionals) {
     // process open again after the result is printed — the bug we are
     // fixing. 500ms covers the disable() calls + socket close on a healthy
     // link; a stalled endpoint is abandoned and the loop drains.
-    try { await Promise.race([disconnect(), new Promise(r => setTimeout(r, 500))]); } catch { /* best effort */ }
+    // Clear the bound timer as soon as the race settles: the setTimeout is
+    // ref'd (deliberately — an unref'd timer cannot by itself hold a loop
+    // open, per exit() above), so leaving it pending after a fast
+    // disconnect() would keep the process alive for the full 500ms on every
+    // clean command, even ones that never opened CDP.
+    let disconnectBound;
+    try {
+      await Promise.race([
+        disconnect(),
+        new Promise(r => { disconnectBound = setTimeout(r, 500); }),
+      ]);
+    } catch { /* best effort */ } finally {
+      clearTimeout(disconnectBound);
+    }
     process.exitCode = 0;
   } catch (err) {
     await handleError(err);

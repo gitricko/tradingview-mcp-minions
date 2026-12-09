@@ -350,4 +350,58 @@ describe('CLI one-shot exit (regression)', () => {
     assert.equal(exitCode, 0);
     assert.equal(JSON.parse(stdout).success, true);
   });
+
+  it('clean no-CDP commands exit FAST — the leftover race timer cannot hold the loop 500ms', async () => {
+    // Exit-LATENCY regression (Greptile P2 on PR #24): the 500ms
+    // disconnect-bound timer in execute() is ref'd, so if it is left
+    // pending after Promise.race settles on a fast disconnect(), EVERY
+    // clean command — even ones that never open CDP — pays a 500ms floor
+    // before the loop drains. The timer is now cleared as soon as the race
+    // settles, so these commands must exit well under that floor.
+    //
+    // Measure INSIDE the child: spawn overhead alone can exceed 500ms on a
+    // loaded machine, so parent-side wall time cannot discriminate. The
+    // child runs its own CLI, records its own wall time around it, and
+    // prints both the CLI result and a __exitMs line.
+    const source = '//@version=6\nindicator("t")\nplot(close)';
+    const cleanEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!/^TV_/.test(k)) cleanEnv[k] = v;
+    }
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { execFileSync } from 'node:child_process';
+      const t0 = performance.now();
+      execFileSync(process.execPath, ${JSON.stringify([CLI, 'pine', 'analyze'])}, { input: ${JSON.stringify(source)} });
+      const elapsed = Math.round(performance.now() - t0);
+      process.stdout.write('__exitMs=' + elapsed + '\\n');
+    `], {
+      env: { ...cleanEnv, ...stubEnv() },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    const { exitCode, timedOut } = await new Promise((resolve) => {
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGKILL');
+      }, 10000);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ exitCode: code, timedOut });
+      });
+      child.stdin.end();
+    });
+    assert.equal(timedOut, false, 'harness itself timed out');
+    assert.equal(exitCode, 0, `harness failed: ${stderr}`);
+    const m = stdout.match(/__exitMs=(\d+)/);
+    assert.ok(m, `no __exitMs line in output: ${stdout}`);
+    const childElapsed = Number(m[1]);
+    assert.ok(
+      childElapsed < 500,
+      `clean command took ${childElapsed}ms inside the child — the 500ms race timer is still holding the loop open`,
+    );
+  });
 });
