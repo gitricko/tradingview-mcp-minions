@@ -11,15 +11,36 @@ import { disconnect } from '../connection.js';
  * CDP WebSocket both trip
  *   Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c
  * crashing with a nonzero code even after the command already reported its
- * result. Set the exit code, close CDP, and let the loop drain naturally; an
- * unref'd timer force-exits only if some handle genuinely hangs. Mirrors the
- * success path (execute), which already drains instead of calling exit().
+ * result. Set the exit code, close CDP, and let the loop drain naturally.
+ * The old code armed an unref'd 3s force-exit backstop. unref() does NOT
+ * prevent the timer from firing — it only stops the timer itself from
+ * keeping the event loop alive. The actual bug chain was: the leaked CDP
+ * WebSocket kept the loop alive, which also kept the unref'd timer alive, so
+ * the timer DID fire after 3s and process.exit(code) ran — but only after
+ * 3s, and process.exit from a loop with open handles raced libuv's handle
+ * teardown on Windows, producing the crash above. The fix: close the real
+ * handles (disconnect()) so the loop drains naturally; arm a REF'D backstop
+ * only when non-stdio handles remain, so it genuinely fires if something is
+ * still stuck.
  */
 async function exit(code) {
   process.exitCode = code;
   try { await disconnect(); } catch { /* already closed */ }
-  const t = setTimeout(() => process.exit(code), 3000);
-  t.unref();
+  // Force-exit backstop, armed ONLY when non-stdio handles remain after
+  // disconnect(). ref() is deliberate: an unref'd timer cannot by itself
+  // keep the event loop open, so when it IS the only remaining handle the
+  // process exits before it ever matters. The old code's unref'd timer was
+  // kept alive by the leaked CDP WebSocket instead — it DID fire at 3s, and
+  // process.exit(code) from a loop with open handles raced libuv's teardown
+  // on Windows (the crash described above), so unbounded it is not a
+  // backstop at all except in the success path where nothing is leaked.
+  // Arming a ref'd timer only when handles remain means a clean teardown
+  // (only stdio pipes left) skips it entirely and drains immediately, while
+  // a genuinely stuck handle is force-exited with the real code after 3s.
+  const remaining = process.getActiveResourcesInfo().filter((r) => r !== 'PipeWrap');
+  if (remaining.length > 0) {
+    setTimeout(() => process.exit(code), 3000);
+  }
 }
 
 /** @type {Map<string, { description: string, options?: object, handler: Function, subcommands?: Map<string, object> }>} */
@@ -264,9 +285,32 @@ async function execute(handler, values, positionals) {
   try {
     const result = await handler(values, positionals);
     console.log(JSON.stringify(result, null, 2));
-    // Let the event loop drain instead of process.exit() — avoids a Windows
-    // libuv double-close assertion when undici's fetch keepalive socket is
-    // still open at exit time.
+    // Close CDP before letting the event loop drain. Without this the CDP
+    // WebSocket stays open after the result prints and the process never
+    // exits — every one-shot `tv <command>` had to be killed by an external
+    // timeout. disconnect() is a no-op when no client is connected (e.g.
+    // `pine check`, `pine analyze`, help paths), so it costs nothing there.
+    // Still no process.exit(): the graceful drain avoids the Windows libuv
+    // double-close assertion when undici's fetch keepalive socket is still
+    // open at exit time (see exit() above).
+    // Bound the cleanup so a slow/silent endpoint can never hold the
+    // process open again after the result is printed — the bug we are
+    // fixing. 500ms covers the disable() calls + socket close on a healthy
+    // link; a stalled endpoint is abandoned and the loop drains.
+    // Clear the bound timer as soon as the race settles: the setTimeout is
+    // ref'd (deliberately — an unref'd timer cannot by itself hold a loop
+    // open, per exit() above), so leaving it pending after a fast
+    // disconnect() would keep the process alive for the full 500ms on every
+    // clean command, even ones that never opened CDP.
+    let disconnectBound;
+    try {
+      await Promise.race([
+        disconnect(),
+        new Promise(r => { disconnectBound = setTimeout(r, 500); }),
+      ]);
+    } catch { /* best effort */ } finally {
+      clearTimeout(disconnectBound);
+    }
     process.exitCode = 0;
   } catch (err) {
     await handleError(err);
