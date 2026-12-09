@@ -359,31 +359,39 @@ describe('CLI one-shot exit (regression)', () => {
     // before the loop drains. The timer is now cleared as soon as the race
     // settles, so these commands must exit well under that floor.
     //
-    // The CLI child self-instruments via --import passed as its OWN argv
-    // (not NODE_OPTIONS): NODE_OPTIONS re-tokenizes its value, so a
-    // checkout path containing spaces would split the preload path into
-    // separate arguments and the child would fail before running (Greptile
-    // P2). As plain argv entries the path is one token whatever it
-    // contains. The preload stamps the wall clock right after module load
-    // (after Node startup, before the CLI's own imports) and at process
-    // exit; the test asserts on that load->exit window only, so Node
-    // startup and CLI import time are excluded — a busy runner that takes
-    // >500ms just to load the CLI cannot fail this test (Greptile P2).
-    // A discriminating check, not a flaky one: the unfixed code measured
-    // ~540-560ms on the exit window; the fixed code measures ~25-65ms.
+    // The latency window is measured in the PARENT, not by a child-side
+    // preload (Greptile P2): an in-child clock starting at module load
+    // still includes CLI import time, which on a busy runner can exceed
+    // 500ms and fail the test even with the timer bug fixed. Instead the
+    // parent stamps its wall clock when the CLI's result JSON has arrived
+    // on stdout and again when the child closes; the measured
+    // result-printed -> exit window is pure post-result exit-drain latency,
+    // immune to Node startup and import time.
+    // A discriminating check, not a flaky one — observed on this machine
+    // with the test itself: the unfixed code (clearTimeout removed) took
+    // 510ms on this window and the assertion failed; the fixed code takes
+    // ~10-40ms.
     const source = '//@version=6\nindicator("t")\nplot(close)';
-    const preloadFile = join(__dirname, 'helpers', 'exit_latency_preload.mjs');
     const cleanEnv = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (!/^TV_/.test(k)) cleanEnv[k] = v;
     }
-    const child = spawn(process.execPath, ['--import', preloadFile, CLI, 'pine', 'analyze'], {
+    const child = spawn(process.execPath, [CLI, 'pine', 'analyze'], {
       env: { ...cleanEnv, ...stubEnv() },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (d) => { stdout += d; });
+    let tResultPrinted = null;
+    child.stdout.on('data', (d) => {
+      stdout += d;
+      // The success result is a single JSON blob ending in a closing
+      // brace; once it has fully arrived, the CLI has finished its work
+      // and only the exit drain is left to measure.
+      if (tResultPrinted === null && /\}\s*$/.test(stdout)) {
+        tResultPrinted = performance.now();
+      }
+    });
     child.stderr.on('data', (d) => { stderr += d; });
     const { exitCode, timedOut } = await new Promise((resolve) => {
       let timedOut = false;
@@ -399,12 +407,11 @@ describe('CLI one-shot exit (regression)', () => {
     });
     assert.equal(timedOut, false, 'CLI child timed out');
     assert.equal(exitCode, 0, `CLI failed: ${stderr}`);
-    const m = stderr.match(/__exitWindowMs=(\d+)/);
-    assert.ok(m, `no __exitWindowMs line on stderr: ${stderr}`);
-    const exitWindow = Number(m[1]);
+    assert.ok(tResultPrinted !== null, 'never observed the result JSON on stdout');
+    const drainMs = Math.round(performance.now() - tResultPrinted);
     assert.ok(
-      exitWindow < 500,
-      `exit window (module load -> process exit) took ${exitWindow}ms — the 500ms race timer is still holding the loop open`,
+      drainMs < 500,
+      `post-result exit drain took ${drainMs}ms — the 500ms race timer is still holding the loop open`,
     );
   });
 });
