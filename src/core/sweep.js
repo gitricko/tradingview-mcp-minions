@@ -48,10 +48,24 @@ export function parsePanelStats(stats = {}) {
     else if (/^\d{1,6}$/.test(tc.trim())) total = num(tc);
     // else: panel trade_count is unreliable (e.g. a year) -> keep null, never invent.
   }
-  const pf = num(pick('Profit factor'));
+  // PF card with no losses renders 'Profit factor\n—' (older) or leaks the
+  // next card 'Gross profit\n185.74USD…' (current) — neither is a number.
+  // Guard: a PF string containing another label, or an em-dash, is unavailable;
+  // PF is then undefined (∞ when GP>0,GL=0) — stored null, never the GP amount.
+  const pfRaw = pick('Profit factor');
+  const pfBad = pfRaw == null || /profit|loss|—|--/.test(String(pfRaw).replace(/^Profit factor\s*$/i, '')) && (String(pfRaw).includes('Gross') || String(pfRaw).includes('—'));
+  const pfCard = pfBad ? null : num(pfRaw);
   const net = num(all['Total PnL'] ?? pick('Net profit'));
-  const grossProfit = num(pick('Gross profit'));
-  const grossLoss = num(pick('Gross loss'));
+  // Gross profit/loss cards live in analysis_cards on current builds
+  // ('0USD0.00%', '636.39USD0.64%' — gross LOSS is positive magnitude there);
+  // older/alternate panels name them in key_stats with a signed loss.
+  // Normalize: gross_loss is returned negative (signed), gross_pnl = GP+GL.
+  const gpRaw = pick('Gross profit');
+  const glRaw = pick('Gross loss');
+  const grossProfit = gpRaw == null ? null : Math.abs(num(gpRaw));
+  let grossLoss = glRaw == null ? null : -Math.abs(num(glRaw));
+  if (grossLoss != null && String(glRaw).trim().startsWith('-')) grossLoss = -Math.abs(num(glRaw));
+  if (grossLoss === 0) grossLoss = 0; // avoid -0
   const winRateRaw = num(pick('Profitable trades'));
   // Profitable trades may be "37.30% 662/1775" — win-rate % is first number.
   let winRate = null;
@@ -59,17 +73,20 @@ export function parsePanelStats(stats = {}) {
   if (wins == null && winRate != null && total) wins = Math.round(total * winRate / 100);
   if (losses == null && total != null && wins != null) losses = total - wins;
   const maxdd = num(pick('Max drawdown'));
+  const pf = pfCard != null ? pfCard : (grossProfit != null && grossLoss != null && grossLoss < 0 ? grossProfit / Math.abs(grossLoss) : (pfCard ?? null));
   return {
     net_pnl: net,
     gross_pnl: (grossProfit != null && grossLoss != null) ? grossProfit + grossLoss : null,
     gross_profit: grossProfit, gross_loss: grossLoss,
-    profit_factor: pf,
+    profit_factor: pf, profit_factor_undefined: pfCard == null && grossLoss === 0 && grossProfit > 0,
     total_trades: total, winning_trades: wins, losing_trades: losses,
     win_rate_pct: winRate,
     expectancy: (net != null && total) ? net / total : num(pick('Expectancy')),
     max_drawdown: maxdd,
-    max_drawdown_pct: num(pick('Max drawdown', 'Max drawdown %')) && String(pick('Max drawdown %') || '').includes('%') ? num(pick('Max drawdown %')) : null,
-    avg_trade: num(pick('Average PnL') ?? pick('Avg trade')),
+    max_drawdown_pct: (() => { const v = pick('Max drawdown %') ?? all['Max drawdown as % of initial capital']; if (v == null || !String(v).includes('%')) return null; return num(v); })(),
+    // Average trade: panel card if present, else net/total (same identity as
+    // expectancy) — but only when both are real; never invented from empty cards.
+    avg_trade: (() => { const c = num(pick('Average PnL') ?? pick('Avg trade') ?? pick('Average trade')); if (c != null) return c; return (net != null && total) ? net / total : null; })(),
     mode: stats.mode ?? null, range_read_back: stats.range ?? null,
     raw_key_stats: ks, raw_analysis_cards: ac,
   };
@@ -104,13 +121,24 @@ export function readJsonl(path) {
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }
+export const EMPTY_STATS_REASON = 'no stats rendered (empty key_stats cards)';
 export function completedKeys(records) {
   const s = new Set();
-  for (const r of records) if (r.status === 'completed' && r.resume_key) s.add(r.resume_key);
+  for (const r of records) if ((r.status === 'completed' || r.status === 'no-trades') && r.resume_key) s.add(r.resume_key);
   return s;
+}
+/** Classify a record: missing metrics reason for CSV/docs (never a bare dash). */
+export function missingReason(r) {
+  if (r.status === 'no-trades') return r.empty_reason || EMPTY_STATS_REASON;
+  if (r.error) return String(r.error).split('\n')[0];
+  if (r.status !== 'completed') return r.status || '';
+  const miss = [];
+  for (const f of ['net_pnl','profit_factor','total_trades','win_rate_pct','max_drawdown']) if (r[f] == null) miss.push(f);
+  return miss.length ? `panel did not provide: ${miss.join(', ')}` : '';
 }
 export function rankResults(records, { minTrades = 10, maxDrawdownPct = null } = {}) {
   const completed = records.filter(r => r.status === 'completed');
+  const noTrades = records.filter(r => r.status === 'no-trades');
   const eligible = completed.filter(r => (r.total_trades ?? 0) >= minTrades && r.net_pnl != null);
   const flagged = completed.filter(r => !eligible.includes(r));
   const sort = arr => [...arr].sort((a, b) => {
@@ -120,7 +148,7 @@ export function rankResults(records, { minTrades = 10, maxDrawdownPct = null } =
     if (aPen !== bPen) return aPen - bPen;
     return (b.net_pnl ?? -Infinity) - (a.net_pnl ?? -Infinity);
   });
-  return { ranked: sort(eligible), flagged, policy: { minTrades, primary: 'net_pnl at fixed sizing, split_half_ok first', maxDrawdownPct } };
+  return { ranked: sort(eligible), flagged, no_trades: noTrades, policy: { minTrades, primary: 'net_pnl at fixed sizing, split_half_ok first', maxDrawdownPct } };
 }
 export function csvEscape(v) {
   if (v == null) return '';
@@ -128,10 +156,28 @@ export function csvEscape(v) {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 export function buildCsv(records) {
-  const cols = ['trial_id', 'stage', 'timestamp', 'symbol', 'timeframe', 'range_read_back', 'resume_key', 'status', 'error', 'net_pnl', 'gross_pnl', 'profit_factor', 'total_trades', 'winning_trades', 'losing_trades', 'win_rate_pct', 'expectancy', 'max_drawdown', 'avg_trade', 'inputs_read_back', 'broker_settings'];
+  const cols = ['trial_id', 'stage', 'timestamp', 'symbol', 'timeframe', 'range_read_back', 'resume_key', 'status', 'error', 'net_pnl', 'gross_pnl', 'gross_profit', 'gross_loss', 'profit_factor', 'total_trades', 'winning_trades', 'losing_trades', 'win_rate_pct', 'expectancy', 'max_drawdown', 'max_drawdown_pct', 'avg_trade', 'missing_reason', 'inputs_read_back', 'broker_settings'];
   return [cols.join(','), ...records.map(r => [
-    r.trial_id, r.stage, r.timestamp, r.symbol, r.timeframe, r.range_read_back, r.resume_key, r.status, r.error, r.net_pnl, r.gross_pnl, r.profit_factor, r.total_trades, r.winning_trades, r.losing_trades, r.win_rate_pct, r.expectancy, r.max_drawdown, r.avg_trade, r.inputs_read_back, r.broker_settings,
+    r.trial_id, r.stage, r.timestamp, r.symbol, r.timeframe, r.range_read_back, r.resume_key, r.status, r.error, r.net_pnl, r.gross_pnl, r.gross_profit, r.gross_loss, r.profit_factor, r.total_trades, r.winning_trades, r.losing_trades, r.win_rate_pct, r.expectancy, r.max_drawdown, r.max_drawdown_pct, r.avg_trade, missingReason(r), r.inputs_read_back, r.broker_settings,
   ].map(csvEscape).join(','))].join('\n') + '\n';
+}
+function fmt(v, digits) { if (v == null || v === '') return ''; const n = Number(v); return Number.isFinite(n) ? n.toFixed(digits) : String(v); }
+function cell(v, digits, reason) { return v == null ? (reason ? `— (${reason})` : '—') : fmt(v, digits); }
+/** Markdown tables generated FROM records — the only sanctioned way to publish results. */
+export function buildReportTables(records, { title = 'MES1! sweep results' } = {}) {
+  const reasonFor = (r) => missingReason(r) || 'not provided by panel';
+  const lines = [];
+  lines.push(`# ${title}`, '');
+  const counts = {};
+  for (const r of records) counts[r.status || 'unknown'] = (counts[r.status || 'unknown'] || 0) + 1;
+  lines.push(`Records: ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(', ')} (total ${records.length}). Empty cells show the reason the panel/recorder gave — never a bare dash over available data.`, '');
+  lines.push('| TF | Trial | Status | Net PnL | Gross PnL | PF | Trades | Win% | MaxDD | Avg trade |', '|---|---|---|---|---|---|---|---|---|---|');
+  for (const r of records) {
+    const rs = reasonFor(r);
+    lines.push(`| ${r.timeframe ?? ''} | ${r.trial_id ?? ''} | ${r.status ?? ''} | ${cell(r.net_pnl, 2, rs)} | ${cell(r.gross_pnl, 2, rs)} | ${cell(r.profit_factor, 3, rs)} | ${r.total_trades ?? `— (${rs})`} | ${cell(r.win_rate_pct, 2, rs)} | ${cell(r.max_drawdown, 2, rs)} | ${cell(r.avg_trade, 2, rs)} |`);
+  }
+  lines.push('');
+  return lines.join('\n');
 }
 function eqInput(a, b) {
   if (typeof a === 'number' && typeof b === 'number') return Math.abs(a - b) < 1e-9;
@@ -272,7 +318,7 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
           }
           const prevInputsKey = runSweep._prevInputsKey;
           const thisKey = JSON.stringify(cell.inputs);
-          if (prevInputsKey && prevInputsKey !== thisKey && JSON.stringify(stats.key_stats || {}) === JSON.stringify(runSweep._prevStatsKey || {})) {
+          if (prevInputsKey && prevInputsKey !== thisKey && Object.keys(stats.key_stats || {}).length && JSON.stringify(stats.key_stats || {}) === JSON.stringify(runSweep._prevStatsKey || {})) {
             throw new Error('stale panel: key_stats identical to previous trial despite different inputs — recompute did not land; trial not recorded as cell');
           }
           runSweep._prevInputsKey = thisKey;
@@ -303,8 +349,18 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
           } catch { curveRef = null; }
         }
         const parsed = parsePanelStats(stats);
-        if (!stats.key_stats || !Object.keys(stats.key_stats).length || parsed.net_pnl == null) {
-          throw new Error(`no deep stats rendered (key_stats empty, range=${stats.range}) — no-trade/no-data cell or stale panel; not recorded as completed`);
+        // Explicit range verified by read-back earlier; preset requires Last-N-days match below too.
+        if (cell.range.preset && stats.range) {
+          const want = cell.range.preset === 'last_365_days' ? 'Last 365 days' : cell.range.preset === 'last_90_days' ? 'Last 90 days' : null;
+          if (want && !String(stats.range).includes(want)) throw new Error(`range read-back mismatch: panel shows ${stats.range}, requested preset ${cell.range.preset} (${want}) — refusing to record under requested range`);
+        }
+        const emptyStats = !stats.key_stats || !Object.keys(stats.key_stats).length || parsed.net_pnl == null;
+        if (emptyStats) {
+          // Genuinely no-trade/no-data for verified inputs+range: record as no-trades
+          // (distinct from completed-with-numbers and failed-to-run). Inputs/range
+          // were already read-back-verified above, so this is a verdict, not a failure.
+          const rec = { ...base, status: 'no-trades', entity_id, inputs_read_back, range_read_back: stats.range, empty_reason: EMPTY_STATS_REASON, ...parsed, equity_summary: null, equity_curve_file: null, elapsed_ms: Date.now() - started, recompute_wait_ms: waitMs, error: null };
+          appendFileSync(jsonl, JSON.stringify(rec) + '\n'); records.push(rec); continue;
         }
         const rec = { ...base, status: 'completed', entity_id, inputs_read_back, range_read_back: stats.range, ...parsed,
           equity_summary: equity && equity.success !== false ? equity.legend || equity : null, equity_curve_file: curveRef,
@@ -324,10 +380,11 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
   // Persist tables.
   const all = readJsonl(jsonl);
   writeFileSync(join(outputDir, 'results.csv'), buildCsv(all));
-  const { ranked, flagged } = rankResults(all);
+  writeFileSync(join(outputDir, 'results.md'), buildReportTables(all));
+  const { ranked, flagged, no_trades } = rankResults(all);
   writeFileSync(join(outputDir, 'results.json'), JSON.stringify({ records: all, ranked_trial_ids: ranked.map(r => r.trial_id), flagged_trial_ids: flagged.map(r => r.trial_id) }, null, 2));
   let after = null;
   try { after = await deps.getState({ _deps }); } catch {}
   writeFileSync(join(outputDir, 'chart-snapshot-after.json'), JSON.stringify({ at: now().toISOString(), state: after, note: 'Runner does not remove pre-existing studies; strategy entity left loaded (see before snapshot). Symbol/TF left at last trial.' }, null, 2));
-  return { success: true, output_dir: outputDir, snapshot_before: snapshot, trials: all.length, completed: all.filter(r => r.status === 'completed').length, failed: all.filter(r => r.status === 'failed').length, ranked: ranked.map(r => r.trial_id), stopped };
+  return { success: true, output_dir: outputDir, snapshot_before: snapshot, trials: all.length, completed: all.filter(r => r.status === 'completed').length, no_trades: (no_trades || all.filter(r => r.status === 'no-trades')).length, failed: all.filter(r => r.status === 'failed').length, ranked: ranked.map(r => r.trial_id), stopped };
 }
