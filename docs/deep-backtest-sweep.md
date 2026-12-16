@@ -42,9 +42,11 @@ interrupt loses at most the in-flight trial. Ctrl-C stops between trials.
    inputs (stale-pad guard).
 5. Set deep range (`range.preset` cheap path, or explicit
    `range.from/to` calendar), require `mode: "deep"` after a preset —
-   standard numbers are never recorded as deep. Require non-empty
-   `key_stats` with a parseable Total PnL (240m/Daily no-trade cells
-   render empty cards and are recorded `failed`, not completed-with-nulls).
+   standard numbers are never recorded as deep — and require the range
+   read-back to match the requested preset. Empty `key_stats` with
+   verified inputs+range (240m/Daily no-trade cells) records as
+   **`no-trades`** — distinct from `completed` (numbers) and `failed`
+   (couldn't verify/run); excluded from ranking, counted separately.
 6. Parse panel cards (Unicode minus U+2212 handled; `null` ≠ 0) and append
    one JSONL record: trial id, timestamp, symbol, TF, range read back,
    inputs read back, broker settings, net/gross PnL, profit factor,
@@ -52,7 +54,7 @@ interrupt loses at most the in-flight trial. Ctrl-C stops between trials.
    summary, raw cards, elapsed/recompute waits, status/error.
 
 Outputs in `--out`: `trials.jsonl` (append-only truth), `results.csv`,
-`results.json`, `chart-snapshot-before/after.json`. Resume key =
+`results.md` (generated tables), `results.json`, `chart-snapshot-before/after.json`. Regenerate any published table with `node scripts/sweep-report.mjs <trials.jsonl> <out.md> --csv <out.csv>`. Resume key =
 sha256(symbol, TF, range, inputs, broker, strategy).
 
 Broker settings: when `broker` is present in the matrix the runner writes
@@ -106,19 +108,27 @@ qtyPercent 25. Matrix: `examples/sweep-mes1.json` — Stage 0 baselines
 trend off/Bar/Daily, Signal-vs-ATR, RR), Stage 2 pre-declared refine
 template (45 cells), Stage 3 recency template (3). Dry-run: 88 trials.
 
-**Executed live (full 365d deep, `Last 365 days` read back):** 85 cells
-recorded `completed`, 3 Stage-3 preset cells `failed` (preset menu click
-did not change header on this build — range stayed `Last 365 days`).
-Raw grid: `live-full/trials.jsonl` (archived with the task data, not in
-this repo).
+**Executed live (full 365d deep, `Last 365 days` read back):** 54 cells
+with numbers (published as “85 completed” — re-stamped on reproduction:
+31 of those rendered empty cards and are now `no-trades`), 3 Stage-3
+preset cells `failed` (preset menu click did not change header on this
+build — range stayed `Last 365 days`). Raw grid: `live-full/trials.jsonl`
+(archived with the task data, not in this repo). Tables below are
+generated from the records by `scripts/sweep-report.mjs` /
+`buildReportTables` — never hand-filled (the original baselines table
+hand-dashed Win%/MaxDD that the CSV already contained; see
+`docs/mes1-reproduction.md` §2). Independent reproduction of 32 cells:
+24 match · 2 drift (published `dir-Any` 15m/60m were stale-panel reads) ·
+6 cannot-reproduce (no-trades) — full verdicts + captain recipe in
+`docs/mes1-reproduction.md`.
 
 Baselines (defaults: Same Direction, wick off, Bar EMA200, Signal-Candle
-SL, RR2.0):
+SL, RR2.0) — generated:
 
 | TF | Net PnL | PF | Trades | Win% | MaxDD |
 |---|---|---|---|---|---|
-| 15m | −$1,011.01 | 0.629 | 13 | — | — |
-| 60m | −$669.16 | 0.217 | 3 | — | — |
+| 15m | −$1,011.01 | 0.629 | 13 | 30.77 | 1309.79 |
+| 60m | −$669.16 | 0.217 | 3 | 33.33 | 669.16 |
 | 240m | no stats rendered (no-trade cell) | | | | |
 | D | no stats rendered (no-trade cell) | | | | |
 
