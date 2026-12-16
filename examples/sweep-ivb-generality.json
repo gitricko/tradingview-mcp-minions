@@ -1,0 +1,138 @@
+{
+  "name": "IVB Entry/Exit generality probe — SQQQ 5m small grid",
+  "report_title": "IVB Entry/Exit generality probe — SQQQ results",
+  "symbol": "SQQQ",
+  "strategy": {
+    "name": "IVBStrat",
+    "entity_match": "IVB Entry/Exit",
+    "pine_source": "ivb-5min-entry-exit/ivb-entry-exit-strategy.pine",
+    "pine_sha256": "c981bc401a5d84c97e1145a0eda62d8fd85348ccd57ca2aa5fef7f3abb704dbd"
+  },
+  "broker": null,
+  "broker_note": "No broker-dialog writes: fixed basis is the loaded entity's own strategy properties (percent_of_equity sizing mirrored by the qtyPercent input in every cell, commission 0.05% declaration-only). Same basis for every cell.",
+  "ranking_policy": {
+    "primary": "net_pnl at fixed sizing",
+    "gates": "min 10 trades; split-half dependence flagged not winner",
+    "claim": "generality probe only — proves the runner drives a second, differently-shaped strategy; not an optimization result"
+  },
+  "notes": [
+    "IVB input keys are Pine variable names; runner maps via input_ids to positional in_N and read-back-verifies each cell. Verified live: entity TF07OW exposes no metaInfo names, positional in_0..in_9 are the Pine inputs in declaration order.",
+    "Guaranteed no-trades cell: cell-notr-15 — on the 15-minute chart the OR window 09:30-10:00 holds only 2 bars, so orBars never reaches the OR-bar-count minimum (4 here) and no break can ever arm. Zero trades is a VALID cell outcome (status no-trades + missing_reason), not an error.",
+    "Range is an explicit ~90-day calendar window per cell (NOT a preset): live-verified 2026-12-16 that set-deep-bt-preset last_90_days/last_7_days fail on the current build — the Testing-period menu exposes 195 title-leaf rows (all indicator inputs + panel cards) so the runner's positional preset index clicks the wrong element, while the explicit calendar walk (setDeepBacktestRange) succeeds. This exercises the runner's explicit-range branch instead."
+  ],
+  "trials": [
+    {
+      "id": "base-5-body-6bars",
+      "stage": "baseline",
+      "symbol": "SQQQ",
+      "timeframe": "5",
+      "range": { "from": "2026-06-17", "to": "2026-09-15" },
+      "inputs": {
+        "i_tz": "America/New_York",
+        "i_confMode": "Candle Body (Close/Open)",
+        "i_orStartMin": 570,
+        "i_orEndMin": 600,
+        "i_sessionEnd": 960,
+        "i_orBarCount": 6,
+        "i_maxTrades": 0,
+        "qtyPercent": 25.0
+      }
+    },
+    {
+      "id": "5-candlehigh-6bars",
+      "stage": "stage1",
+      "symbol": "SQQQ",
+      "timeframe": "5",
+      "range": { "from": "2026-06-17", "to": "2026-09-15" },
+      "inputs": {
+        "i_tz": "America/New_York",
+        "i_confMode": "Candle High",
+        "i_orStartMin": 570,
+        "i_orEndMin": 600,
+        "i_sessionEnd": 960,
+        "i_orBarCount": 6,
+        "i_maxTrades": 0,
+        "qtyPercent": 25.0
+      }
+    },
+    {
+      "id": "5-body-5bars",
+      "stage": "stage1",
+      "symbol": "SQQQ",
+      "timeframe": "5",
+      "range": { "from": "2026-06-17", "to": "2026-09-15" },
+      "inputs": {
+        "i_tz": "America/New_York",
+        "i_confMode": "Candle Body (Close/Open)",
+        "i_orStartMin": 570,
+        "i_orEndMin": 600,
+        "i_sessionEnd": 960,
+        "i_orBarCount": 5,
+        "i_maxTrades": 0,
+        "qtyPercent": 25.0
+      }
+    },
+    {
+      "id": "5-body-7bars-end930",
+      "stage": "stage1",
+      "symbol": "SQQQ",
+      "timeframe": "5",
+      "range": { "from": "2026-06-17", "to": "2026-09-15" },
+      "inputs": {
+        "i_tz": "America/New_York",
+        "i_confMode": "Candle Body (Close/Open)",
+        "i_orStartMin": 570,
+        "i_orEndMin": 600,
+        "i_sessionEnd": 930,
+        "i_orBarCount": 7,
+        "i_maxTrades": 0,
+        "qtyPercent": 25.0
+      }
+    },
+    {
+      "id": "5-candlehigh-4bars-end930",
+      "stage": "stage1",
+      "symbol": "SQQQ",
+      "timeframe": "5",
+      "range": { "from": "2026-06-17", "to": "2026-09-15" },
+      "inputs": {
+        "i_tz": "America/New_York",
+        "i_confMode": "Candle High",
+        "i_orStartMin": 570,
+        "i_orEndMin": 600,
+        "i_sessionEnd": 930,
+        "i_orBarCount": 4,
+        "i_maxTrades": 0,
+        "qtyPercent": 25.0
+      }
+    },
+    {
+      "id": "cell-notr-15",
+      "stage": "notrades-probe",
+      "symbol": "SQQQ",
+      "timeframe": "15",
+      "range": { "from": "2026-06-17", "to": "2026-09-15" },
+      "inputs": {
+        "i_tz": "America/New_York",
+        "i_confMode": "Candle Body (Close/Open)",
+        "i_orStartMin": 570,
+        "i_orEndMin": 600,
+        "i_sessionEnd": 960,
+        "i_orBarCount": 4,
+        "i_maxTrades": 0,
+        "qtyPercent": 25.0
+      }
+    }
+  ],
+  "input_ids": {
+    "i_tz": "in_0",
+    "i_confMode": "in_1",
+    "i_orStartMin": "in_2",
+    "i_orEndMin": "in_3",
+    "i_sessionEnd": "in_4",
+    "i_orBarCount": "in_5",
+    "i_maxTrades": "in_6",
+    "qtyPercent": "in_9"
+  },
+  "live_entity_note": "Verified live 2026-06: entity TF07OW 'IVB Entry/Exit — Strategy' on BATS:SQQQ 5m exposes NO metaInfo() names (same as MES case); getInputValues() gives positional in_0..in_9 for the Pine inputs in declaration order (i_tz, i_confMode, i_orStartMin, i_orEndMin, i_sessionEnd, i_orBarCount, i_maxTrades, i_showBand, i_showBox, qtyPercent), then strategy properties in_10+. in_9 (qtyPercent) and in_12 (properties mirror) both carry 25; sweep writes in_9, read-back verified per cell."
+}

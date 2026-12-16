@@ -164,10 +164,12 @@ export function buildCsv(records) {
 function fmt(v, digits) { if (v == null || v === '') return ''; const n = Number(v); return Number.isFinite(n) ? n.toFixed(digits) : String(v); }
 function cell(v, digits, reason) { return v == null ? (reason ? `— (${reason})` : '—') : fmt(v, digits); }
 /** Markdown tables generated FROM records — the only sanctioned way to publish results. */
-export function buildReportTables(records, { title = 'MES1! sweep results' } = {}) {
+export function buildReportTables(records, { title } = {}) {
   const reasonFor = (r) => missingReason(r) || 'not provided by panel';
   const lines = [];
-  lines.push(`# ${title}`, '');
+  // Title comes from the matrix when supplied; the generic fallback must not
+  // name any one strategy/symbol (verified live 2026-12-16 driving IVB on SQQQ).
+  lines.push(`# ${title || 'Sweep results'}`, '');
   const counts = {};
   for (const r of records) counts[r.status || 'unknown'] = (counts[r.status || 'unknown'] || 0) + 1;
   lines.push(`Records: ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(', ')} (total ${records.length}). Empty cells show the reason the panel/recorder gave — never a bare dash over available data.`, '');
@@ -205,7 +207,8 @@ function findEntity(state, cell) {
     if (f) return f.id;
     // entity_id may be session-stale; fall through to name matching but surface it.
   }
-  const needle = String(cell.strategy?.entity_match || cell.strategy?.name || 'Sweep').toLowerCase();
+  const needle = String(cell.strategy?.entity_match || cell.strategy?.name || '').toLowerCase();
+  if (!needle) throw new Error('cell strategy needs entity_match or name to resolve the strategy entity');
   // Prefer strategy-looking studies, then title substring.
   const byName = studies.find(s => String(s.name || '').toLowerCase().includes(needle));
   return byName?.id || null;
@@ -250,7 +253,7 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
         if (String(st.resolution || st.timeframe || '') !== String(cell.timeframe)) { await deps.setTimeframe({ timeframe: cell.timeframe, _deps }); tfChanged = true; }
         const st2 = await deps.getState({ _deps });
         const entity_id = findEntity(st2, cell);
-        if (!entity_id) throw new Error(`strategy entity not found (match=${cell.strategy?.entity_match || cell.strategy?.name || 'Sweep'}); studies=${JSON.stringify(st2.studies || [])}`);
+        if (!entity_id) throw new Error(`strategy entity not found (match=${cell.strategy?.entity_match || cell.strategy?.name}); studies=${JSON.stringify(st2.studies || [])}`);
         if (cell.broker) {
           const b = await deps.setBrokerSettings({ ...cell.broker, _deps });
           if (b && b.success === false) throw new Error(`broker settings rejected: ${b.error || JSON.stringify(b)}`);
@@ -318,7 +321,10 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
           }
           const prevInputsKey = runSweep._prevInputsKey;
           const thisKey = JSON.stringify(cell.inputs);
-          if (prevInputsKey && prevInputsKey !== thisKey && Object.keys(stats.key_stats || {}).length && JSON.stringify(stats.key_stats || {}) === JSON.stringify(runSweep._prevStatsKey || {})) {
+          // The guard only means something when the stats are non-empty: an
+          // empty card set (a genuine zero-trade cell) repeats across cells by
+          // design and must NOT be read as a stale panel.
+          if (prevInputsKey && prevInputsKey !== thisKey && Object.keys(stats.key_stats || {}).length && JSON.stringify(stats.key_stats || {}) !== '{}' && JSON.stringify(stats.key_stats || {}) === JSON.stringify(runSweep._prevStatsKey || {})) {
             throw new Error('stale panel: key_stats identical to previous trial despite different inputs — recompute did not land; trial not recorded as cell');
           }
           runSweep._prevInputsKey = thisKey;
@@ -380,7 +386,7 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
   // Persist tables.
   const all = readJsonl(jsonl);
   writeFileSync(join(outputDir, 'results.csv'), buildCsv(all));
-  writeFileSync(join(outputDir, 'results.md'), buildReportTables(all));
+  writeFileSync(join(outputDir, 'results.md'), buildReportTables(all, { title: matrix.report_title }));
   const { ranked, flagged, no_trades } = rankResults(all);
   writeFileSync(join(outputDir, 'results.json'), JSON.stringify({ records: all, ranked_trial_ids: ranked.map(r => r.trial_id), flagged_trial_ids: flagged.map(r => r.trial_id) }, null, 2));
   let after = null;

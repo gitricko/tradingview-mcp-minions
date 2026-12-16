@@ -160,6 +160,13 @@ describe('ranking', () => {
     const csv = buildCsv([{ trial_id: 'x,1', net_pnl: null, inputs_read_back: { rr: 2 } }]);
     assert.match(csv, /"x,1"/);
   });
+  it('buildReportTables default title is strategy-agnostic (no MES1! hardcoding)', () => {
+    const md = buildReportTables([{ trial_id: 't', timeframe: '5', status: 'completed', net_pnl: 1, total_trades: 1 }]);
+    assert.match(md, /^# Sweep results/m);
+    assert.doesNotMatch(md, /MES1/);
+    const md2 = buildReportTables([{ trial_id: 't', timeframe: '5', status: 'completed', net_pnl: 1, total_trades: 1 }], { title: 'Custom IVB title' });
+    assert.match(md2, /^# Custom IVB title/m);
+  });
 });
 
 describe('getInputs core', () => {
