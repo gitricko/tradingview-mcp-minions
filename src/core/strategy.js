@@ -57,30 +57,31 @@ function _resolve(deps) {
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * Deep-BT presets, in the fixed on-screen order the Testing-period menu
- * exposes them (verified live against TradingView 3.5.1 — the menu strings
- * are NOT i18n-guarded, so the preset maps to a POSITION, never a label):
+ * Deep-BT presets of the Testing-period menu (verified live against the
+ * current TradingView Desktop build):
  *
- *   0 Default / 1 Last 7 days / 2 Last 30 days / 3 Last 90 days /
+ *   0 Available chart range / 1 Last 7 days / 2 Last 30 days / 3 Last 90 days /
  *   4 Last 365 days / 5 Entire history / 6 Custom date range
  *
- * `index` is the item's position among the menu rows that carry a
- * `[class*="title-"]` label; `verify` names what the panel header shows
- * AFTER the click, so success is confirmed by reading the range back rather
- * than by trusting the click.
+ * Each preset is matched to its menu ROW by structure: the row's visible
+ * label must start with (and equal, modulo whitespace) the expected label,
+ * case-insensitively. Position is only used as a tie-break among identical
+ * labels; a missing or ambiguous label match is an error, never a positional
+ * click. `verify` names what the panel header shows AFTER the click, so
+ * success is confirmed by reading the range back rather than trusting it.
  */
 const DEEP_BT_PRESETS = {
   // The days presets render their literal name in the header range label, so
   // matching it is the strongest confirmation.
-  last_7_days: { index: 1, verify: 'Last 7 days' },
-  last_30_days: { index: 2, verify: 'Last 30 days' },
-  last_90_days: { index: 3, verify: 'Last 90 days' },
-  last_365_days: { index: 4, verify: 'Last 365 days' },
+  last_7_days: { label: 'last 7 days', verify: 'Last 7 days' },
+  last_30_days: { label: 'last 30 days', verify: 'Last 30 days' },
+  last_90_days: { label: 'last 90 days', verify: 'Last 90 days' },
+  last_365_days: { label: 'last 365 days', verify: 'Last 365 days' },
   // "Entire history" renders as CONCRETE dates in the header (verified live:
   // "Feb 11, 2010 — Nov 27, 2026"), never the literal string — so a confirmed
   // change to a concrete year-range, different from the pre-click range,
   // counts as the read-back proof.
-  entire_history: { index: 5, verify: 'Entire history', allowConcrete: true },
+  entire_history: { label: 'entire history', verify: 'Entire history', allowConcrete: true },
 };
 
 // ── Page-side helpers ──────────────────────────────────────────────────────
@@ -623,12 +624,16 @@ export async function setDeepBacktestRange({ from, to, _deps } = {}) {
  * need ~155 arrow clicks to cross years) and no day-cell click to enable a
  * submit button.
  *
- * WHY THE ITEM IS MATCHED BY STRUCTURE: the preset menu rows are the only
- * things carrying a `[class*="title-FtwwRr7u"]`-style title leaf, and the
- * menu strings ("Testing period", "Last 90 days", …) are NOT i18n-guarded.
- * Matching on English text would silently miss a non-English client, so the
- * preset argument maps to the menu POSITION and the visible text is reported
- * back as evidence only.
+ * WHY THE ITEM IS MATCHED BY STRUCTURE: the preset menu rows live in the
+ * Testing-period popup portal (`[class*="contentDefaultAppearance" i]`)
+ * whose visible text contains a "Testing period" heading — the only such
+ * popup on the current build — and every row carries a title leaf inside a
+ * `[class*="middle-"]` wrapper. A document-wide `[class*="title-" i]`
+ * scrape matches 150+ elements (every indicator input title), so the scrape
+ * is scoped to that popup container and each preset is matched to its row
+ * by the row's visible LABEL (English menu strings; a non-English client or
+ * a renamed menu string fails loudly instead of clicking a positional
+ * guess).
  *
  * WHY THE CLICK IS A REAL CDP MOUSE EVENT: a bare `.click()` on the range
  * button can collapse the Strategy Tester panel (the button doubles as the
@@ -722,59 +727,124 @@ export async function setDeepBacktestPreset({ preset, poll_ms, confirm_timeout_m
   await clickAt(rangeBtn);
   await new Promise(r => setTimeout(r, 700));
 
-  // Step 3 — snapshot the menu's items. The Testing-period menu rows are the
-  // only elements in the document carrying a `[class*="title-FtwwRr7u"]`
-  // title leaf, which is a hash-named CSS-module class and therefore stable
-  // against i18n: the menu's visible strings are not translated, but the
-  // structure is, so the preset maps to index rather than to text. The text
-  // is reported back so the caller sees what was clicked.
+  // Step 3 — snapshot the menu's items, SCOPED to the Testing-period popup
+  // portal. The popup is the only visible
+  // `[class*="contentDefaultAppearance"]` container whose text carries a
+  // "Testing period" heading; its rows are `[class*="middle-"]` wrappers
+  // with a title leaf. A document-wide title scrape would match every
+  // indicator-input title in the chart (150+ elements live), so positional
+  // clicks are impossible here: each row is labelled and the caller matches
+  // the requested preset by that label, failing loudly when it is absent.
   const menu = await evaluate(`
     (function() {
-      var items = [];
-      var titles = [].slice.call(document.querySelectorAll('[class*="title-" i]'));
-      for (var i = 0; i < titles.length; i++) {
-        var t = titles[i];
-        if (t.offsetParent === null) continue;
-        // A menu ROW is a [class*="middle-"] wrapper (or any clickable
-        // ancestor) containing this title leaf — that is the row to click.
-        var row = t.closest('[class*="middle-" i]') || t.closest('[role="button"], [role="menuitem"]') || t.parentElement;
-        if (!row) continue;
-        if (items.indexOf(row) !== -1) continue;
-        var label = (t.innerText || t.textContent || '').replace(/[\\u00a0\\u202f]/g, ' ').trim();
-        if (!label) continue;
-        var r = row.getBoundingClientRect();
-        if (r.width < 1 || r.height < 1) continue;
-        items.push(row);
+      function __scanPopup() {
+        var cands = [].slice.call(document.querySelectorAll('[class*="contentDefaultAppearance" i]'));
+        var popup = null;
+        for (var i = 0; i < cands.length; i++) {
+          if (cands[i].offsetParent === null) continue;
+          if (/testing\\s+period/i.test(cands[i].innerText || '')) { popup = cands[i]; break; }
+        }
+        if (!popup) return null;
+        var rows = [].slice.call(popup.querySelectorAll('[class*="middle-"]'));
+        var out = [];
+        for (var o = 0; o < rows.length; o++) {
+          var row = rows[o];
+          if (row.offsetParent === null) continue;
+          var leaf = row.querySelector('[class*="title-"]');
+          var label = ((leaf || row).innerText || '').replace(/[\\u00a0\\u202f]/g, ' ').replace(/\\s+/g, ' ').trim();
+          if (!label) continue;
+          var rb = row.getBoundingClientRect();
+          if (rb.width < 1 || rb.height < 1) continue;
+          out.push({ label: label, x: Math.round(rb.x + rb.width / 2), y: Math.round(rb.y + rb.height / 2), dpr: window.devicePixelRatio || 1 });
+        }
+        return out;
       }
-      var out = [];
-      for (var o = 0; o < items.length; o++) {
-        var rb = items[o].getBoundingClientRect();
-        out.push({ label: (items[o].querySelector('[class*="title-" i]') || items[o]).innerText.replace(/[\\u00a0\\u202f]/g, ' ').trim(), x: Math.round(rb.x + rb.width / 2), y: Math.round(rb.y + rb.height / 2), dpr: window.devicePixelRatio || 1 });
+      var items = __scanPopup();
+      // The range button is a TOGGLE: when the menu was already open (an
+      // earlier run, or the caller pre-opened it) this click CLOSES it, so
+      // re-open once and rescan rather than reporting a missing popup.
+      if (!items) {
+        var shell = document.querySelector('[class*="reportShell-" i]');
+        var btns = shell ? [].slice.call(shell.querySelectorAll('button, [role="button"]')) : [];
+        var rangeShape = /\\b(19|20)\\d{2}\\b[\\s\\S]{1,60}[—\\-–][\\s\\S]{1,60}\\b(19|20)\\d{2}\\b/;
+        var presetShape = /(^|\\s)(last\\s+\\d+\\s+days|entire\\s+history)($|\\s)/i;
+        for (var b = 0; b < btns.length; b++) {
+          if (btns[b].offsetParent === null) continue;
+          var aria = btns[b].getAttribute('aria-label') || '';
+          var txt = (btns[b].textContent || '').trim();
+          if (rangeShape.test(aria) || rangeShape.test(txt) || presetShape.test(' ' + txt + ' ') || /days|history/i.test(aria)) {
+            var r = btns[b].getBoundingClientRect();
+            return { reopen: true, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), dpr: window.devicePixelRatio || 1 };
+          }
+        }
+        return { items: [], count: 0, popup_found: false };
       }
-      return { items: out, count: out.length };
+      return { items: items, count: items.length, popup_found: true };
     })()
   `);
+  if (menu && menu.reopen) {
+    // Our toggle-click closed an already-open menu: click again to reopen.
+    await clickAt(menu);
+    await new Promise(r => setTimeout(r, 700));
+    const retry = await evaluate(`
+      (function() {
+        var cands = [].slice.call(document.querySelectorAll('[class*="contentDefaultAppearance" i]'));
+        for (var i = 0; i < cands.length; i++) {
+          if (cands[i].offsetParent === null) continue;
+          if (!/testing\\s+period/i.test(cands[i].innerText || '')) continue;
+          var rows = [].slice.call(cands[i].querySelectorAll('[class*="middle-"]'));
+          var out = [];
+          for (var o = 0; o < rows.length; o++) {
+            var row = rows[o];
+            if (row.offsetParent === null) continue;
+            var leaf = row.querySelector('[class*="title-"]');
+            var label = ((leaf || row).innerText || '').replace(/[\\u00a0\\u202f]/g, ' ').replace(/\\s+/g, ' ').trim();
+            if (!label) continue;
+            var rb = row.getBoundingClientRect();
+            if (rb.width < 1 || rb.height < 1) continue;
+            out.push({ label: label, x: Math.round(rb.x + rb.width / 2), y: Math.round(rb.y + rb.height / 2), dpr: window.devicePixelRatio || 1 });
+          }
+          return { items: out, count: out.length, popup_found: true };
+        }
+        return { items: [], count: 0, popup_found: false };
+      })()
+    `);
+    if (retry && retry.items && retry.items.length > 0) {
+      Object.assign(menu, retry);
+    }
+  }
   if (!menu || !menu.items || menu.items.length === 0) {
     return {
       success: false,
-      error: 'Testing-period menu did not open — no preset menu items found after clicking the range button',
+      error: menu && menu.popup_found === false
+        ? 'Testing-period popup container not found after clicking the range button'
+        : 'Testing-period menu did not open — no preset menu items found after clicking the range button',
       preset,
-      stage: 'menu-items',
+      stage: menu && menu.popup_found === false ? 'menu-popup' : 'menu-items',
       source: 'dom',
     };
   }
-  if (spec.index >= menu.items.length) {
+  // Match the preset to its row by LABEL, never by position: a document-wide
+  // or re-ordered menu must not silently click a neighbouring row. An exact
+  // (case-insensitive) label match is required; among duplicates the first
+  // row wins, and zero matches is an explicit error.
+  const wantLabel = spec.label.toLowerCase();
+  const normLabel = (s) => String(s || '').replace(/[\u00a0\u202f]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  const matches = [];
+  menu.items.forEach((item, idx) => {
+    if (normLabel(item.label) === wantLabel) matches.push({ item, index: idx });
+  });
+  if (matches.length === 0) {
     return {
       success: false,
-      error: `Testing-period menu exposed ${menu.items.length} item(s), so preset "${preset}" (position ${spec.index}) is not present in this build`,
+      error: `Testing-period menu has no row labeled "${spec.verify}" — presets are matched by label, not position, so nothing was clicked`,
       preset,
-      stage: 'menu-index',
+      stage: 'menu-label',
       menu_items: menu.items.map(i => i.label),
       source: 'dom',
     };
   }
-
-  const target = menu.items[spec.index];
+  const target = matches[0].item;
 
   // Step 4 — click the preset row with a real mouse event.
   await clickAt(target);
@@ -835,7 +905,7 @@ export async function setDeepBacktestPreset({ preset, poll_ms, confirm_timeout_m
       error: 'preset was clicked but the Strategy Tester panel did not report a stable state at the poll deadline',
       preset,
       stage: 'confirm',
-      menu_item: { index: spec.index, label: target.label },
+      menu_item: { label: target.label },
       before_range: before.success ? before.range : null,
       source: 'dom',
       note: 'The deep run may still be recomputing; poll strategy_read_deep_stats to confirm.',
@@ -847,7 +917,7 @@ export async function setDeepBacktestPreset({ preset, poll_ms, confirm_timeout_m
       error: `preset "${preset}" was clicked but the panel header still shows ${JSON.stringify(after.range)} instead of a ${spec.verify} range`,
       preset,
       stage: 'confirm-range',
-      menu_item: { index: spec.index, label: target.label },
+      menu_item: { label: target.label },
       before_range: before.success ? before.range : null,
       display_range: after.range,
       source: 'dom',
@@ -857,7 +927,7 @@ export async function setDeepBacktestPreset({ preset, poll_ms, confirm_timeout_m
   return {
     success: true,
     preset,
-    menu_item: { index: spec.index, label: target.label },
+    menu_item: { label: target.label },
     display_range: after.range,
     mode: after.mode,
     evidence: {
