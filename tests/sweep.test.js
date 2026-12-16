@@ -121,6 +121,44 @@ describe('runSweep with fakes', () => {
     const r = await runSweep({ matrix: matrix(5), dryRun: true, smoke: true, signal: false });
     assert.equal(r.trial_count, 3);
   });
+  // Explicit-range matrix with live-style range display: the runner verifies
+  // the displayed range for explicit ranges, so fakes must echo the display form.
+  function yearMatrix() {
+    return { broker: null, strategy: { entity_match: 'SwpManip' }, trials: [{ id: 't0', stage: 'stage0', symbol: 'MES1!', timeframe: '60', range: { from: '2023-01-01', to: '2023-12-31' }, inputs: { rr: 2 } }] };
+  }
+  const liveRangeStr = () => {
+    const fmt = (ymd) => { const d = new Date(ymd + 'T00:00:00Z'); return d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' }); };
+    return `${fmt('2023-01-01')} \u2014 ${fmt('2023-12-31')}`;
+  };
+  it('empty key_stats on first reads is not a settle signal (mid-recompute guard)', async () => {
+    const out = mkdtempSync(join(tmpdir(), 'sweep-'));
+    const deps = fakeDeps();
+    // Live failure mode (2026-12-16 IVB yearly smoke): deep recompute still
+    // running -> readDeepStats returns success with empty key_stats twice in a
+    // row and the OLD settle loop recorded a real 376-trade year as no-trades
+    // in 15 ms. Fake: first two reads empty, then real numbers.
+    const liveRange = liveRangeStr();
+    let n = 0;
+    deps.readDeepStats = async () => {
+      n++;
+      if (n <= 2) return { success: true, mode: 'deep', range: liveRange, trade_count: '2023', recomputing: false, key_stats: {}, analysis_cards: {} };
+      return { success: true, mode: 'deep', range: liveRange, trade_count: '376', recomputing: false,
+        key_stats: { 'Total PnL': '\u22123,926.63USD', 'Profit factor': '0.818', 'Max drawdown': '6,363.74USD', 'Profitable trades': '53.19% 200/376' }, analysis_cards: {} };
+    };
+    const r = await runSweep({ matrix: yearMatrix(), outputDir: out, _deps: deps, signal: false });
+    assert.equal(r.no_trades, 0, `failed=${r.failed} completed=${r.completed}: ${readFileSync(join(out, 'trials.jsonl'), 'utf8').slice(0, 300)}`);
+    assert.equal(r.completed, 1);
+    const rec = JSON.parse(readFileSync(join(out, 'trials.jsonl'), 'utf8').trim());
+    assert.equal(rec.total_trades, 376);
+  });
+  it('persistently empty panel still records no-trades (genuine zero-trade cell)', async () => {
+    const out = mkdtempSync(join(tmpdir(), 'sweep-'));
+    const deps = fakeDeps();
+    const liveRange = liveRangeStr();
+    deps.readDeepStats = async () => ({ success: true, mode: 'deep', range: liveRange, trade_count: '2026', recomputing: false, key_stats: {}, analysis_cards: {} });
+    const r = await runSweep({ matrix: yearMatrix(), outputDir: out, _deps: deps, signal: false });
+    assert.equal(r.no_trades, 1, `failed=${r.failed}: ${readFileSync(join(out, 'trials.jsonl'), 'utf8').slice(0, 400)}`); assert.equal(r.completed, 0); assert.equal(r.failed, 0);
+  });
 });
 
 describe('ranking', () => {

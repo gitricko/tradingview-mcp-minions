@@ -311,10 +311,20 @@ export async function runSweep({ matrix, outputDir, dryRun = false, smoke = fals
         if (stats && stats.success) {
           let prevKey = JSON.stringify(stats.key_stats || {});
           let _settled = false;
+          const isEmptyKey = (s) => !s?.key_stats || !Object.keys(s.key_stats).length;
           for (let i = 0; i < 24; i++) {
             const again = await deps.readDeepStats({ wait: false, _deps });
             if (!again || again.success === false) break;
             const k = JSON.stringify(again.key_stats || {});
+            // Empty key_stats on a mid-recompute panel are NOT a settle signal:
+            // readDeepStats only sets recomputing for labelled-but-valueless
+            // cards, so a deep recompute whose cards have not rendered yet reads
+            // as a stable empty set (observed live 2026-12-16: a no-trades cell
+            // recorded while the year had 376 real trades, settling twice on
+            // empty in 15 ms). Require a non-empty stable read before settling;
+            // if the panel is still empty after the whole loop it stays empty
+            // and records no-trades as before.
+            if (isEmptyKey(stats)) { stats = again; prevKey = k; await new Promise(r => setTimeout(r, 1500)); continue; }
             if (k === prevKey) { _settled = true; stats = again; break; }
             prevKey = k; stats = again;
             await new Promise(r => setTimeout(r, 1500));
