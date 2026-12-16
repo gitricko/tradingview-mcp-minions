@@ -23,7 +23,10 @@ function classify(expr) {
   if (s.includes('role="tab"')) return 'tabswitch';
   if (s.includes('Open strategy report')) return 'ensurePanel';
   if (s.includes('date range button not found in strategy tester')) return 'rangeBtn';
-  if (s.includes('[class*="title-" i]')) return 'menu';            // preset-menu item scan
+  // The preset-menu scrape must be SCOPED to the Testing-period popup
+  // portal — a document-wide title scan regresses here.
+  if (s.includes('[class*="contentDefaultAppearance" i]')) return 'menu';
+  if (s.includes('[class*="title-" i]')) throw new Error('unscoped document-wide title scrape detected in page expression');
   return 'unknown';
 }
 
@@ -48,12 +51,15 @@ function baseAnswers(overrides = {}) {
     tabswitch: { ok: true, x: 1, y: 1, dpr: 1 },
     ensurePanel: { open: true },
     rangeBtn: { ok: true, x: 10, y: 10, dpr: 1, text: DEEP_RANGE },
-    // Seven menu rows in Testing-period order: Default / Last 7 / Last 30 /
-    // Last 90 / Last 365 days / Entire history / Custom date range.
+    // Seven menu rows in Testing-period order (current build): Available
+    // chart range / Last 7 / Last 30 / Last 90 / Last 365 days / Entire
+    // history / Custom date range. Rows are matched by LABEL, so the order
+    // and any extra non-preset rows are irrelevant.
     menu: {
       count: 7,
+      popup_found: true,
       items: [
-        { label: 'Default', x: 20, y: 20, dpr: 1 },
+        { label: 'Available chart range', x: 20, y: 20, dpr: 1 },
         { label: 'Last 7 days', x: 21, y: 21, dpr: 1 },
         { label: 'Last 30 days', x: 22, y: 22, dpr: 1 },
         { label: 'Last 90 days', x: 23, y: 23, dpr: 1 },
@@ -119,13 +125,16 @@ describe('core/strategy.js — deep-BT preset (smoke)', () => {
     // would not burn the live 90 s deadline.
     const names = ['last_7_days', 'last_30_days', 'last_90_days', 'last_365_days', 'entire_history'];
     for (const preset of names) {
-      mockRun({ menu: { count: 0, items: [] } });
+      mockRun({ menu: { count: 0, popup_found: true, items: [] } });
       const r = await strategy.setDeepBacktestPreset({ preset, poll_ms: 50, confirm_timeout_ms: 400 });
       assert.equal(r.success, false);
       assert.equal(r.preset, preset);
       assert.equal(r.stage, 'menu-items', 'a valid preset must reach the menu scan');
     }
   });
+
+  // Short poll/confirm bounds for tests that deliberately never confirm.
+  const FAST = { poll_ms: 50, confirm_timeout_ms: 400 };
 
   // ── Failure branches ──────────────────────────────────────────────
 
@@ -139,27 +148,71 @@ describe('core/strategy.js — deep-BT preset (smoke)', () => {
   });
 
   it('test_setDeepBacktestPreset_smoke_fails_when_the_menu_did_not_open', async () => {
-    mockRun({ menu: { count: 0, items: [] } });
+    mockRun({ menu: { count: 0, popup_found: true, items: [] } });
     const r = await strategy.setDeepBacktestPreset({ preset: 'last_90_days' });
     assert.equal(r.success, false);
     assert.equal(r.stage, 'menu-items');
     assert.match(r.error, /Testing-period menu did not open/);
   });
 
-  it('test_setDeepBacktestPreset_smoke_fails_when_the_menu_is_short_of_that_preset', async () => {
-    // A build whose Testing-period menu exposes fewer rows than the preset's
-    // position must say so — clicking a neighbouring row would set a range
-    // the caller never asked for.
-    mockRun({ menu: { count: 3, items: [
-      { label: 'Default', x: 20, y: 20, dpr: 1 },
+  it('test_setDeepBacktestPreset_smoke_fails_when_the_popup_container_is_absent', async () => {
+    // The range button was clicked but the Testing-period popup portal never
+    // appeared (wrong button, closed menu, build change): report it as its
+    // own stage instead of scanning the document.
+    mockRun({ menu: { count: 0, popup_found: false, items: [] } });
+    const r = await strategy.setDeepBacktestPreset({ preset: 'last_90_days' });
+    assert.equal(r.success, false);
+    assert.equal(r.stage, 'menu-popup');
+    assert.match(r.error, /popup container not found/);
+  });
+
+  it('test_setDeepBacktestPreset_smoke_fails_loudly_when_the_label_is_absent', async () => {
+    // A build whose Testing-period menu lacks the requested row must error
+    // with the labels it DID see — never click a positional neighbour.
+    mockRun({ menu: { count: 3, popup_found: true, items: [
+      { label: 'Available chart range', x: 20, y: 20, dpr: 1 },
       { label: 'Last 7 days', x: 21, y: 21, dpr: 1 },
       { label: 'Last 30 days', x: 22, y: 22, dpr: 1 },
     ] } });
     const r = await strategy.setDeepBacktestPreset({ preset: 'entire_history' });
     assert.equal(r.success, false);
-    assert.equal(r.stage, 'menu-index');
-    assert.match(r.error, /3 item\(s\)/);
-    assert.deepEqual(r.menu_items, ['Default', 'Last 7 days', 'Last 30 days']);
+    assert.equal(r.stage, 'menu-label');
+    assert.match(r.error, /no row labeled "Entire history"/);
+    assert.deepEqual(r.menu_items, ['Available chart range', 'Last 7 days', 'Last 30 days']);
+  });
+
+  it('test_setDeepBacktestPreset_smoke_never_clicks_when_the_menu_has_150_unrelated_titles', async () => {
+    // THE DEFECT THIS LOCKS: on the current build a document-wide
+    // [class*="title-"] scrape matches ~150 elements (indicator inputs,
+    // panel cards) and positional clicks land on the wrong row. The scrape
+    // is scoped to the popup portal, so a menu snapshot with ONLY the real
+    // preset rows is the only thing that can produce a click — and a preset
+    // absent from THAT snapshot errors instead of clicking by position.
+    const mouse = [];
+    installCdpMocks({
+      evaluate: async (expr) => {
+        const tag = classify(expr);
+        if (tag === 'menu') {
+          // Scoped popup with just two rows — no "Last 90 days" anywhere.
+          return { count: 2, popup_found: true, items: [
+            { label: 'Available chart range', x: 20, y: 20, dpr: 1 },
+            { label: 'Last 7 days', x: 21, y: 21, dpr: 1 },
+          ] };
+        }
+        return baseAnswers()[tag];
+      },
+      getClient: async () => ({
+        Input: { dispatchMouseEvent: async (a) => { mouse.push(a); } },
+        close: async () => {},
+      }),
+    });
+    const r = await strategy.setDeepBacktestPreset({ preset: 'last_90_days', ...FAST });
+    assert.equal(r.success, false);
+    assert.equal(r.stage, 'menu-label');
+    // No click may land on any menu-row coordinates (20,20 / 21,21): the
+    // only mouse events are the opener-less range button (10,10).
+    const menuClicks = mouse.filter(m => m.type === 'mousePressed' && ((m.x === 20 && m.y === 20) || (m.x === 21 && m.y === 21)));
+    assert.equal(menuClicks.length, 0, 'an unmatched preset must not click by position');
   });
 
   it('test_setDeepBacktestPreset_smoke_fails_when_a_closed_panel_has_no_opener', async () => {
@@ -172,11 +225,6 @@ describe('core/strategy.js — deep-BT preset (smoke)', () => {
     assert.equal(r.success, false);
     assert.match(r.error, /Open strategy report/);
   });
-
-  // The opener test uses a short confirm deadline too: with the shell still
-  // closed the confirmation never lands, so the 90 s live deadline would burn
-  // the whole run.
-  const FAST = { poll_ms: 50, confirm_timeout_ms: 400 };
 
   it('test_setDeepBacktestPreset_smoke_opens_a_closed_panel_via_the_report_button', async () => {
     // The panel shell is absent → the tool must click the opener with a real
@@ -216,10 +264,10 @@ describe('core/strategy.js — deep-BT preset (smoke)', () => {
       { type: 'mouseReleased', x: 600, y: 1800, button: 'left' },
     );
     // The preset row itself was reached with its own real mouse event. The
-    // mocked menu puts "Entire history" at position 5 of 7 (x:25, y:25), so a
-    // click at those coordinates is the preset row, not any other row.
+    // mocked menu labels "Entire history" at (25,25), so a click at those
+    // coordinates is the labelled row, chosen by label not position.
     const presetClicks = mouse.filter(m => m.type === 'mousePressed' && m.x === 25 && m.y === 25);
-    assert.equal(presetClicks.length, 1, 'the preset menu row was clicked with a real mouse event');
+    assert.equal(presetClicks.length, 1, 'the labelled preset menu row was clicked with a real mouse event');
   });
 
   it('test_setDeepBacktestPreset_smoke_fails_when_the_header_never_shows_the_preset', async () => {
@@ -234,25 +282,31 @@ describe('core/strategy.js — deep-BT preset (smoke)', () => {
     assert.equal(r.display_range, DEEP_RANGE);
     assert.equal(r.before_range, DEEP_RANGE);
     // The clicked row is still reported, so the caller can see what was tried.
-    assert.deepEqual(r.menu_item, { index: 3, label: 'Last 90 days' });
+    assert.deepEqual(r.menu_item, { label: 'Last 90 days' });
   });
 
-  it('test_setDeepBacktestPreset_smoke_reports_the_preset_row_it_clicked_by_position', async () => {
-    // The row is chosen by POSITION, not by English text: each preset must map
-    // to its own row, so a renamed menu string cannot mis-select a range.
+  it('test_setDeepBacktestPreset_smoke_reports_the_preset_row_it_clicked_by_label', async () => {
+    // The row is chosen by LABEL, not by position: each preset must map to
+    // its own labelled row. A REORDERED menu still selects the right row,
+    // which is exactly what a positional scrape cannot do.
     const fast = { poll_ms: 50, confirm_timeout_ms: 400 };
     mockRun();
     const ninety = await strategy.setDeepBacktestPreset({ preset: 'last_90_days', ...fast });
     assert.equal(ninety.success, false);   // header never changed (mock keeps the old range)
-    assert.deepEqual(ninety.menu_item, { index: 3, label: 'Last 90 days' });
+    assert.deepEqual(ninety.menu_item, { label: 'Last 90 days' });
     resetCdpMocks();
-    mockRun();
+    // Reordered menu: "Entire history" first, "Last 90 days" last.
+    mockRun({ menu: { count: 3, popup_found: true, items: [
+      { label: 'Entire history', x: 30, y: 30, dpr: 1 },
+      { label: 'Available chart range', x: 31, y: 31, dpr: 1 },
+      { label: 'Last 90 days', x: 32, y: 32, dpr: 1 },
+    ] } });
     const entire = await strategy.setDeepBacktestPreset({ preset: 'entire_history', ...fast });
-    assert.equal(entire.menu_item.index, 5);
+    assert.deepEqual(entire.menu_item, { label: 'Entire history' });
     resetCdpMocks();
     mockRun();
     const seven = await strategy.setDeepBacktestPreset({ preset: 'last_7_days', ...fast });
-    assert.equal(seven.menu_item.index, 1);
+    assert.deepEqual(seven.menu_item, { label: 'Last 7 days' });
   });
 
   // ── Happy path ────────────────────────────────────────────────────
